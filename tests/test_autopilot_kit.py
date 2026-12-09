@@ -566,65 +566,98 @@ class AutopilotKitTests(unittest.TestCase):
                 MERGE_GATE.fetch_pr_files,
             ) = orig
 
-    def test_p0_release_sync_bare_cache_apply_succeeds(self) -> None:
+    def test_release_sync_isolated_apply_and_reconcile(self) -> None:
+        self.assertEqual(RELEASE_SYNC._resolve_mandatory_check_scripts(None), ())
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            RELEASE_SYNC.build_parser().parse_args(["apply", "--bare-cache", "x.git"])
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             src = root / "src"
-            bare = root / "bare.git"
+            remote_bare = root / "origin.git"
             src.mkdir()
 
-            def _git(cwd: Path, *args: str) -> None:
-                proc = subprocess.run(
-                    ["git", *args],
-                    cwd=str(cwd),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    check=False,
-                )
+            def _git(cwd: Path, *args: str) -> str:
+                proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", check=False)
                 self.assertEqual(proc.returncode, 0, f"git {args} failed: {proc.stderr or proc.stdout}")
+                return proc.stdout.strip()
 
             _git(src, "init", "-b", "main")
             _git(src, "config", "user.name", "Test Bot")
             _git(src, "config", "user.email", "test-bot@example.com")
             (src / "VERSION").write_bytes(b"1.0.0\n")
             (src / "README.md").write_bytes(b"# Demo\n\nVersion: [VERSION](VERSION) (`1.0.0`)\n")
-            (src / "CHANGELOG.md").write_bytes(
-                b"# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2026-12-09\n\n### Added\n- init\n"
-            )
+            (src / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2026-12-09\n\n### Added\n- init\n")
             (src / ".autopilot").mkdir()
-            (src / ".autopilot" / "policy.json").write_bytes(
-                b'{"release": {"verify_scripts": ["check_ok.py"]}}\n'
-            )
+            (src / ".autopilot" / "policy.json").write_bytes(b'{"release": {"verify_scripts": ["check_ok.py"]}}\n')
             (src / "check_ok.py").write_bytes(b"print('ok')\n")
             _git(src, "add", ".")
             _git(src, "commit", "-m", "chore: init")
             _git(src, "tag", "v1.0.0")
-            _git(root, "clone", "--bare", str(src), str(bare))
-            _git(bare, "update-ref", "refs/remotes/origin/main", "refs/heads/main")
+            _git(root, "clone", "--bare", str(src), str(remote_bare))
+            _git(src, "remote", "add", "origin", str(remote_bare))
+            head_before = _git(src, "rev-parse", "HEAD")
+
+            # auto_release_changelog validator & fallback notes integration
+            enriched = AUTO_REL.attach_fallback_notes_if_empty({"pr": 1, "title": "fix(release): repair edge", "body": "", "date": "2026-12-09"})
+            self.assertEqual(AUTO_REL.validate_release_spec(enriched), "")
 
             notes_file = root / "notes.json"
-            notes_file.write_text(json.dumps({"Fixed": ["修复 bare-cache 空路径崩溃"]}), encoding="utf-8")
-            rc, payload = RELEASE_SYNC._run_cli_internal(
-                [
-                    "apply",
-                    "--bare-cache",
-                    str(bare),
-                    "--no-fetch",
-                    "--pr",
-                    "1",
-                    "--title",
-                    "fix(release): repair bare cache receipt",
-                    "--notes-file",
-                    str(notes_file),
-                    "--date",
-                    "2026-12-09",
-                ]
-            )
-            self.assertEqual(rc, 0)
-            self.assertTrue(payload["ok"])
-            self.assertEqual(payload["version"], "1.0.1")
-            self.assertEqual(payload["checks_run"], ["check_ok.py"])
+            notes_file.write_text(json.dumps({"Fixed": ["修复边界异常"]}), encoding="utf-8")
+
+            # Non-push apply builds & runs verify_scripts in isolated worktree with zero residue
+            rc, payload = RELEASE_SYNC._run_cli_internal([
+                "apply", "--repo-dir", str(src), "--pr", "1",
+                "--title", "fix(release): repair edge", "--notes-file", str(notes_file), "--date", "2026-12-09",
+            ])
+            self.assertEqual((rc, payload["ok"], payload["version"], payload["pushed"], payload["checks_run"]), (0, True, "1.0.1", False, ["check_ok.py"]))
+            self.assertEqual(_git(src, "rev-parse", "HEAD"), head_before)
+            self.assertEqual(_git(src, "for-each-ref", "refs/autopilot-release-tx/"), "")
+
+            # --push executes real non-force atomic push to local bare remote
+            rc_p, pay_p = RELEASE_SYNC._run_cli_internal([
+                "apply", "--repo-dir", str(src), "--push", "--pr", "1",
+                "--title", "fix(release): repair edge", "--notes-file", str(notes_file), "--date", "2026-12-09",
+            ])
+            self.assertEqual((rc_p, pay_p["ok"], pay_p["pushed"], pay_p["tag"]), (0, True, True, "v1.0.1"))
+            self.assertEqual(_git(src, "rev-parse", "HEAD"), pay_p["commit_sha"])
+            self.assertEqual((src / "VERSION").read_text(encoding="utf-8").strip(), "1.0.1")
+            self.assertIn("v1.0.1", _git(remote_bare, "tag", "-l").splitlines())
+
+            # --skip-archived returns noop for already-archived PR #1
+            rc_n, pay_n = RELEASE_SYNC._run_cli_internal([
+                "apply", "--repo-dir", str(src), "--skip-archived", "--pr", "1",
+                "--title", "fix(release): repair edge", "--notes-file", str(notes_file), "--date", "2026-12-09",
+            ])
+            self.assertEqual((rc_n, pay_n["ok"], pay_n["noop"]), (0, True, True))
+
+            # Negative: rejected when check script fails
+            (src / "check_ok.py").write_bytes(b"import sys; sys.exit(2)\n")
+            _git(src, "add", "check_ok.py")
+            _git(src, "commit", "-m", "test: break check")
+            with self.assertRaises(RELEASE_SYNC.ReleaseSyncError):
+                RELEASE_SYNC._run_cli_internal([
+                    "apply", "--repo-dir", str(src), "--pr", "2",
+                    "--title", "feat(core): new", "--notes-file", str(notes_file), "--date", "2026-12-09",
+                ])
+            self.assertEqual(_git(src, "for-each-ref", "refs/autopilot-release-tx/"), "")
+
+    def test_status_card_release_and_local_sync_lifecycle(self) -> None:
+        sha = "a" * 40
+        st = STATUS_CARD.make_initial_state(15, head_sha=sha)
+        STATUS_CARD.apply_autopilot_end(st, {"status": "merged", "review_action": "submitted", "head_sha": sha})
+        self.assertTrue(st["merged"])
+        self.assertEqual(st["stages"]["merge_gate"]["state"], "ok")
+        STATUS_CARD.apply_release_sync(st, 15, {"status": "released", "releases": [{"pr": 15, "tag": "v1.2.0", "date": "2026-12-09"}]}, remote_cleanup={"status": "deleted"}, has_local_sync=True)
+        self.assertEqual(st["stages"]["release_sync"]["state"], "ok")
+        self.assertEqual(st["stages"]["release_sync"]["node_sub"], "v1.2.0")
+        STATUS_CARD.apply_local_sync(st, {"ok": True, "status": "cleaned", "sync_local": {"local_head": sha, "local_version": "1.2.0"}, "removed": [{"branch": "feat/x"}], "skipped": [], "warnings": []}, head_branch="feat/x")
+        self.assertEqual(st["stages"]["local_sync"]["state"], "ok")
+        self.assertEqual(st["headline_state"], "ok")
+        # Late non-merge event must not regress merged card
+        self.assertFalse(STATUS_CARD.apply_autopilot_end(st, {"status": "needs-human", "reason": "ci-failed", "head_sha": sha, "blockers": ["late"]}))
+        md = STATUS_CARD.render_card_markdown(st)
+        self.assertIn("v1.2.0", md)
+        self.assertEqual(STATUS_CARD.decode_state(md, 15)["headline_state"], "ok")
 
     def test_speed_and_accuracy_optimizations(self) -> None:
         # 1) pr-autopilot.yml sets queue: max so 3+ concurrent PRs don't drop waiting runs
