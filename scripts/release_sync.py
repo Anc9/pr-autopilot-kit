@@ -39,16 +39,23 @@ HEX_OID_RE = re.compile(r"^[0-9a-f]{40,64}$")
 MANDATORY_CHECK_SCRIPTS: tuple[str, ...] = ()
 
 
-def _resolve_mandatory_check_scripts(repo_root: Path, policy_path: Path | None = None) -> tuple[str, ...]:
-    """从 policy JSON（`--policy` / `AUTOPILOT_POLICY_PATH` / `.autopilot/policy.json`）读取 `release.verify_scripts`。"""
+def _resolve_mandatory_check_scripts(repo_root: Path | None, policy_path: Path | None = None) -> tuple[str, ...]:
+    """从 policy JSON（`AUTOPILOT_POLICY_PATH` / `.autopilot/policy.json`）读取 `release.verify_scripts`。"""
     candidates: list[Path] = []
     if policy_path is not None:
-        candidates.append(policy_path if policy_path.is_absolute() else repo_root / policy_path)
+        if policy_path.is_absolute():
+            candidates.append(policy_path)
+        elif repo_root is not None:
+            candidates.append(repo_root / policy_path)
     env_pol = str(os.environ.get("AUTOPILOT_POLICY_PATH") or "").strip()
     if env_pol:
         ep = Path(env_pol)
-        candidates.append(ep if ep.is_absolute() else repo_root / ep)
-    candidates.append(repo_root / ".autopilot" / "policy.json")
+        if ep.is_absolute():
+            candidates.append(ep)
+        elif repo_root is not None:
+            candidates.append(repo_root / ep)
+    if repo_root is not None:
+        candidates.append(repo_root / ".autopilot" / "policy.json")
     for pol_path in candidates:
         if not pol_path.is_file():
             continue
@@ -2440,7 +2447,7 @@ def _execute_release_transaction(
         "remote": remote,
         "branch": branch,
         "files": list(ALLOWED_RELEASE_FILES),
-        "checks_run": list(_resolve_mandatory_check_scripts(repo_root)),
+        "checks_run": list(last_rec.get("checks_run") or ()),
         "checks_skipped": False,
         "skipped_prs": list(plan.skipped_prs),
         "releases": public_releases,

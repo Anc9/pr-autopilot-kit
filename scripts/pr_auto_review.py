@@ -493,10 +493,7 @@ def render_review_markdown(
 
 
 def _reviewer_logins(bot_login: str) -> frozenset[str]:
-    cleaned = (bot_login or DEFAULT_REVIEWER_BOT).strip().lower()
-    if cleaned.endswith("[bot]"):
-        return frozenset({cleaned, cleaned[: -len("[bot]")]})
-    return frozenset({cleaned, f"{cleaned}[bot]"})
+    return merge_gate.reviewer_logins_for(bot_login or DEFAULT_REVIEWER_BOT)
 
 
 def find_existing_bot_review(
@@ -1111,7 +1108,7 @@ def submit_bot_review(
     verdict: str,
     body_markdown: str,
     *,
-    role: str = "codex",
+    role: str = "reviewer",
     gh_bot_path: Path = DEFAULT_GH_BOT_PATH,
     python_exe: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run,
@@ -1399,7 +1396,7 @@ def escalate_needs_human(
     run_url: str = "",
     mention_login: str | None = None,
     assign_owner: bool = True,
-    bot_role: str = "codex",
+    bot_role: str = "reviewer",
     gh_bot_path: Path = DEFAULT_GH_BOT_PATH,
     runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run,
 ) -> None:
@@ -1482,8 +1479,8 @@ def run_autopilot(
     default_branch = str(policy.get("default_branch") or "main").strip() or "main"
     rev_cfg = policy.get("review") or {}
     bot_login = str(rev_cfg.get("bot_login") or DEFAULT_REVIEWER_BOT).strip()
-    reviewer_role = str(rev_cfg.get("reviewer_role") or "codex").strip()
-    engine = str(rev_cfg.get("engine") or "codex").strip().lower()
+    reviewer_role = str(rev_cfg.get("reviewer_role") or "reviewer").strip()
+    engine = str(rev_cfg.get("engine") or "agy").strip().lower()
     engine_label = "AGY" if engine == "agy" else "Codex"
     model = str(rev_cfg.get("model") or ("gemini-4-carbon-high" if engine == "agy" else "codex/gpt-6.2-sol")).strip()
     effort = str(rev_cfg.get("effort") or ("high" if engine == "agy" else "medium")).strip()
@@ -1547,12 +1544,23 @@ def run_autopilot(
             "reason": f"superseded: workflow_run head={expected_sha[:12]}, current head={head_sha[:12]}",
         }
 
+    def _escalate(esc_status: str, esc_blockers: Sequence[str]) -> None:
+        escalate_needs_human(
+            repo,
+            pr_number,
+            head_sha,
+            esc_status,
+            esc_blockers,
+            label=escalation_label,
+            run_url=run_url,
+            bot_role=reviewer_role,
+            runner=runner,
+        )
+
     is_cross = pr_meta.get("isCrossRepository")
     if is_cross is True and not allow_fork:
         blockers = ["Cross-repository fork PR is blocked from automated review and auto-merge."]
-        escalate_needs_human(
-            repo, pr_number, head_sha, "fork-pr", blockers, label=escalation_label, run_url=run_url, runner=runner
-        )
+        _escalate("fork-pr", blockers)
         return 0, {"status": "needs-human", "reason": "fork-pr", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
     raw_max_af = rev_cfg.get("max_auto_fix_rounds", 0)
@@ -1584,15 +1592,11 @@ def run_autopilot(
             )
             if pf_list is None:
                 blockers = [base_blocker, pf_err_msg]
-                escalate_needs_human(
-                    repo, pr_number, head_sha, "ci-failed", blockers, label=escalation_label, run_url=run_url, runner=runner
-                )
+                _escalate("ci-failed", blockers)
                 return 0, {"status": "needs-human", "reason": "ci-failed", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
             if log_err and not effective_dry_run:
                 blockers = [base_blocker, f"auto-fix skipped: {log_err}"]
-                escalate_needs_human(
-                    repo, pr_number, head_sha, "ci-failed", blockers, label=escalation_label, run_url=run_url, runner=runner
-                )
+                _escalate("ci-failed", blockers)
                 return 0, {"status": "needs-human", "reason": "ci-failed", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
             agy_fix_bin = find_agy_executable(codex_bin_override)
             outcome, af_info = _invoke_autofix_safe(
@@ -1622,15 +1626,11 @@ def run_autopilot(
                 return 0, {"status": "dry-run-autofix", "pr": pr_number, "head_sha": head_sha, **af_info}
             reason = str(af_info.get("reason") or "ci-failed")
             blockers = [base_blocker, *(af_info.get("blockers") or [])]
-            escalate_needs_human(
-                repo, pr_number, head_sha, reason, blockers, label=escalation_label, run_url=run_url, runner=runner
-            )
+            _escalate(reason, blockers)
             return 0, {"status": "needs-human", "reason": reason, "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
         blockers = [base_blocker]
-        escalate_needs_human(
-            repo, pr_number, head_sha, "ci-failed", blockers, label=escalation_label, run_url=run_url, runner=runner
-        )
+        _escalate("ci-failed", blockers)
         return 0, {"status": "needs-human", "reason": "ci-failed", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
     # Step 0: Pure Release PR fast-track (skip AI review when strictly editing release.allowed_files)
@@ -1653,24 +1653,18 @@ def run_autopilot(
         pr_author = str(((pr_meta.get("author") or {}).get("login")) or "").strip().lower()
         if pr_author in _reviewer_logins(bot_login):
             blockers = [f"Cannot self-review PR opened by {pr_author}."]
-            escalate_needs_human(
-                repo, pr_number, head_sha, "self-review-blocked", blockers, label=escalation_label, run_url=run_url, runner=runner
-            )
+            _escalate("self-review-blocked", blockers)
             return 0, {"status": "needs-human", "reason": "self-review-blocked", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
         if engine not in SUPPORTED_REVIEW_ENGINES:
             blockers = [f"Unsupported review engine {engine!r}; expected one of {list(SUPPORTED_REVIEW_ENGINES)}."]
-            escalate_needs_human(
-                repo, pr_number, head_sha, "reviewer-error", blockers, label=escalation_label, run_url=run_url, runner=runner
-            )
+            _escalate("reviewer-error", blockers)
             return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
         reviewer_bin = find_agy_executable(codex_bin_override) if engine == "agy" else find_codex_executable(codex_bin_override)
         if not reviewer_bin:
             blockers = [f"`{engine}` executable not found on self-hosted runner."]
-            escalate_needs_human(
-                repo, pr_number, head_sha, "reviewer-error", blockers, label=escalation_label, run_url=run_url, runner=runner
-            )
+            _escalate("reviewer-error", blockers)
             return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
         with tempfile.TemporaryDirectory(prefix="pr-autopilot-snap-", dir=_pr_autofix._resolve_temp_dir()) as snap_td:
@@ -1678,9 +1672,7 @@ def run_autopilot(
             ok_arch, arch_err = extract_git_archive_safe(repo_root, head_sha, snap_dir, pr_number=pr_number)
             if not ok_arch:
                 blockers = [f"Failed to isolate PR snapshot: {arch_err}"]
-                escalate_needs_human(
-                    repo, pr_number, head_sha, "reviewer-error", blockers, label=escalation_label, run_url=run_url, runner=runner
-                )
+                _escalate("reviewer-error", blockers)
                 return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
             diff_stat, changed_files, diff_text, truncated, diff_err = compute_pr_diff_bundle(
@@ -1688,9 +1680,7 @@ def run_autopilot(
             )
             if diff_err:
                 blockers = [f"Failed to compute PR diff: {diff_err}"]
-                escalate_needs_human(
-                    repo, pr_number, head_sha, "reviewer-error", blockers, label=escalation_label, run_url=run_url, runner=runner
-                )
+                _escalate("reviewer-error", blockers)
                 return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
             try:
@@ -1698,9 +1688,7 @@ def run_autopilot(
                 schema = build_output_schema(blocking_cats, block_severities=block_sevs)
             except ValueError as exc:
                 blockers = [f"Invalid review policy configuration: {exc}"]
-                escalate_needs_human(
-                    repo, pr_number, head_sha, "reviewer-error", blockers, label=escalation_label, run_url=run_url, runner=runner
-                )
+                _escalate("reviewer-error", blockers)
                 return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
             prior_rev = (
@@ -1741,9 +1729,7 @@ def run_autopilot(
             )
             if raw_verdict is None:
                 blockers = [f"{engine_label} read-only review failed: {exec_err}"]
-                escalate_needs_human(
-                    repo, pr_number, head_sha, "reviewer-error", blockers, label=escalation_label, run_url=run_url, runner=runner
-                )
+                _escalate("reviewer-error", blockers)
                 return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
             validated, val_errs = validate_review_payload(
@@ -1755,9 +1741,7 @@ def run_autopilot(
             )
             if validated is None:
                 blockers = [f"{engine_label} output failed strict evidence/schema gate (fail-closed):"] + val_errs
-                escalate_needs_human(
-                    repo, pr_number, head_sha, "reviewer-error", blockers, label=escalation_label, run_url=run_url, runner=runner
-                )
+                _escalate("reviewer-error", blockers)
                 return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
         body_md = render_review_markdown(
@@ -1780,9 +1764,7 @@ def run_autopilot(
             return 0, {"status": "skipped", "pr": pr_number, "reason": "PR head SHA moved during review"}
         if not sub_ok:
             blockers = [f"Failed to post bot review: {sub_err}"]
-            escalate_needs_human(
-                repo, pr_number, head_sha, "reviewer-error", blockers, label=escalation_label, run_url=run_url, runner=runner
-            )
+            _escalate("reviewer-error", blockers)
             return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
         review_action = "submitted"
@@ -1798,9 +1780,7 @@ def run_autopilot(
             pf_list, pf_err_msg = _get_pr_files()
             if pf_list is None:
                 blockers = [base_blocker, pf_err_msg]
-                escalate_needs_human(
-                    repo, pr_number, head_sha, "changes-requested", blockers, label=escalation_label, run_url=run_url, runner=runner
-                )
+                _escalate("changes-requested", blockers)
                 return 0, {"status": "needs-human", "reason": "changes-requested", "pr": pr_number, "head_sha": head_sha, "review_action": review_action, "blockers": blockers}
             agy_fix_bin = find_agy_executable(codex_bin_override)
             outcome, af_info = _invoke_autofix_safe(
@@ -1830,9 +1810,7 @@ def run_autopilot(
                 return 0, {"status": "dry-run-autofix", "pr": pr_number, "head_sha": head_sha, "review_action": review_action, **af_info}
             reason = str(af_info.get("reason") or "changes-requested")
             blockers = [base_blocker, *(af_info.get("blockers") or [])]
-            escalate_needs_human(
-                repo, pr_number, head_sha, reason, blockers, label=escalation_label, run_url=run_url, runner=runner
-            )
+            _escalate(reason, blockers)
             return 0, {
                 "status": "needs-human",
                 "reason": reason,
@@ -1843,9 +1821,7 @@ def run_autopilot(
             }
 
         blockers = [base_blocker]
-        escalate_needs_human(
-            repo, pr_number, head_sha, "changes-requested", blockers, label=escalation_label, run_url=run_url, runner=runner
-        )
+        _escalate("changes-requested", blockers)
         return 0, {
             "status": "needs-human",
             "reason": "changes-requested",
@@ -1859,9 +1835,7 @@ def run_autopilot(
     gate_data, gate_err = _fetch_merge_gate_with_retry(repo, pr_number, sleep_fn=sleep_fn)
     if gate_data is None:
         blockers = [f"Failed to fetch PR merge gate state: {gate_err}"]
-        escalate_needs_human(
-            repo, pr_number, head_sha, "merge-error", blockers, label=escalation_label, run_url=run_url, runner=runner
-        )
+        _escalate("merge-error", blockers)
         return 1, {"status": "merge-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
     current_head = str(gate_data.get("headRefOid") or "").strip()
@@ -1882,23 +1856,12 @@ def run_autopilot(
     pr_files, pf_err = _get_pr_files()
     if guard_meta is None or pr_files is None:
         blockers = [b for b in (gm_err, pf_err) if b]
-        escalate_needs_human(
-            repo, pr_number, head_sha, "merge-error", blockers, label=escalation_label, run_url=run_url, runner=runner
-        )
+        _escalate("merge-error", blockers)
         return 1, {"status": "merge-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
     guard_verdict = merge_gate.evaluate_auto_merge_guardrails(guard_meta, pr_files, policy)
     if not guard_verdict["ok"]:
-        escalate_needs_human(
-            repo,
-            pr_number,
-            head_sha,
-            "guardrail-blocked",
-            guard_verdict["blockers"],
-            label=escalation_label,
-            run_url=run_url,
-            runner=runner,
-        )
+        _escalate("guardrail-blocked", guard_verdict["blockers"])
         return 0, {
             "status": "needs-human",
             "reason": "guardrail-blocked",
@@ -1910,16 +1873,7 @@ def run_autopilot(
         }
 
     if not gate_verdict["ok"]:
-        escalate_needs_human(
-            repo,
-            pr_number,
-            head_sha,
-            "merge-blocked",
-            gate_verdict["blockers"],
-            label=escalation_label,
-            run_url=run_url,
-            runner=runner,
-        )
+        _escalate("merge-blocked", gate_verdict["blockers"])
         return 0, {
             "status": "needs-human",
             "reason": "merge-blocked",
@@ -1970,9 +1924,7 @@ def run_autopilot(
     merged, merge_msg = merge_gate.execute_squash_merge(repo, pr_number, head_sha)
     if not merged:
         blockers = [f"Squash merge failed: {merge_msg}"]
-        escalate_needs_human(
-            repo, pr_number, head_sha, "merge-error", blockers, label=escalation_label, run_url=run_url, runner=runner
-        )
+        _escalate("merge-error", blockers)
         return 1, {"status": "merge-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
     return 0, {

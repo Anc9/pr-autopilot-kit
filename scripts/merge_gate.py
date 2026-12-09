@@ -28,6 +28,16 @@ GH_PR_VIEW_FIELDS = "state,isDraft,headRefOid,mergeable,mergeStateStatus,reviews
 GH_PR_GUARDRAIL_FIELDS = "baseRefName,isCrossRepository,labels,changedFiles"
 
 
+def reviewer_logins_for(bot_login: str) -> frozenset[str]:
+    """Return lowercase login aliases (`foo` and `foo[bot]`) for a configured reviewer bot."""
+    cleaned = (bot_login or "").strip().lower()
+    if not cleaned:
+        return DEFAULT_REVIEWERS
+    if cleaned.endswith("[bot]"):
+        return frozenset({cleaned, cleaned[: -len("[bot]")]})
+    return frozenset({cleaned, f"{cleaned}[bot]"})
+
+
 def _norm_upper(val: Any) -> str:
     return str(val or "").strip().upper()
 
@@ -638,44 +648,70 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    pr_data, err = fetch_pr_data(args.repo, args.pr)
-    if pr_data is None:
-        result: dict[str, Any] = {"ok": False, "repo": args.repo, "pr": args.pr, "blockers": [err]}
-        if args.as_json:
-            print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
-        else:
-            print(f"[merge_gate] BLOCKED PR #{args.pr} ({args.repo}): {err}", file=sys.stderr, flush=True)
-        return 1
-
-    req_checks = _merge_required_checks(args.required_checks)
-    verdict = evaluate_merge_gate(pr_data, required_checks=req_checks)
-    verdict["repo"] = args.repo
-    verdict["pr"] = args.pr
-
-    effective_dry_run = bool(args.dry_run)
+    policy: dict[str, Any] | None = None
     if args.policy is not None:
         try:
             policy = load_policy(args.policy)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
-            verdict["ok"] = False
-            verdict["blockers"].append(f"failed to load policy {args.policy}: {exc}")
-            policy = None
-        if policy is not None:
-            meta, meta_err = fetch_pr_guardrail_meta(args.repo, args.pr)
-            files, files_err = fetch_pr_files(args.repo, args.pr)
-            if meta is None or files is None:
-                verdict["ok"] = False
-                if meta_err:
-                    verdict["blockers"].append(meta_err)
-                if files_err:
-                    verdict["blockers"].append(files_err)
+            err_msg = f"failed to load policy {args.policy}: {exc}"
+            result: dict[str, Any] = {"ok": False, "repo": args.repo, "pr": args.pr, "blockers": [err_msg]}
+            if args.as_json:
+                print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
             else:
-                guard = evaluate_auto_merge_guardrails(meta, files, policy)
-                verdict["guardrails"] = guard
-                effective_dry_run = effective_dry_run or bool(guard["dry_run"])
-                if not guard["ok"]:
-                    verdict["ok"] = False
-                    verdict["blockers"].extend(guard["blockers"])
+                print(f"[merge_gate] BLOCKED PR #{args.pr} ({args.repo}): {err_msg}", file=sys.stderr, flush=True)
+            return 1
+
+    repo = (args.repo or (str(policy.get("repository") or "") if policy is not None else "")).strip()
+    if not repo:
+        err_msg = "missing repository (--repo, GITHUB_REPOSITORY, or policy.repository)"
+        result = {"ok": False, "repo": "", "pr": args.pr, "blockers": [err_msg]}
+        if args.as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+        else:
+            print(f"[merge_gate] BLOCKED PR #{args.pr}: {err_msg}", file=sys.stderr, flush=True)
+        return 1
+
+    required_reviewers = DEFAULT_REVIEWERS
+    if policy is not None:
+        rev_cfg = policy.get("review")
+        if isinstance(rev_cfg, dict) and str(rev_cfg.get("bot_login") or "").strip():
+            required_reviewers = reviewer_logins_for(str(rev_cfg.get("bot_login")))
+
+    pr_data, err = fetch_pr_data(repo, args.pr)
+    if pr_data is None:
+        result = {"ok": False, "repo": repo, "pr": args.pr, "blockers": [err]}
+        if args.as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+        else:
+            print(f"[merge_gate] BLOCKED PR #{args.pr} ({repo}): {err}", file=sys.stderr, flush=True)
+        return 1
+
+    req_checks = _merge_required_checks(args.required_checks)
+    verdict = evaluate_merge_gate(
+        pr_data,
+        required_reviewers=required_reviewers,
+        required_checks=req_checks,
+    )
+    verdict["repo"] = repo
+    verdict["pr"] = args.pr
+
+    effective_dry_run = bool(args.dry_run)
+    if policy is not None:
+        meta, meta_err = fetch_pr_guardrail_meta(repo, args.pr)
+        files, files_err = fetch_pr_files(repo, args.pr)
+        if meta is None or files is None:
+            verdict["ok"] = False
+            if meta_err:
+                verdict["blockers"].append(meta_err)
+            if files_err:
+                verdict["blockers"].append(files_err)
+        else:
+            guard = evaluate_auto_merge_guardrails(meta, files, policy)
+            verdict["guardrails"] = guard
+            effective_dry_run = effective_dry_run or bool(guard["dry_run"])
+            if not guard["ok"]:
+                verdict["ok"] = False
+                verdict["blockers"].extend(guard["blockers"])
 
     if args.merge:
         if verdict["ok"]:
@@ -684,7 +720,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 verdict["dry_run"] = True
                 verdict["would_merge"] = True
             else:
-                merged, merge_msg = execute_squash_merge(args.repo, args.pr, str(verdict["head_ref_oid"]))
+                merged, merge_msg = execute_squash_merge(repo, args.pr, str(verdict["head_ref_oid"]))
                 verdict["merged"] = merged
                 if merge_msg:
                     verdict["merge_output"] = merge_msg
@@ -713,7 +749,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 flush=True,
             )
         else:
-            print(f"[merge_gate] BLOCKED PR #{args.pr} ({args.repo}):", file=sys.stderr, flush=True)
+            print(f"[merge_gate] BLOCKED PR #{args.pr} ({repo}):", file=sys.stderr, flush=True)
             for b in verdict["blockers"]:
                 print(f"  - {b}", file=sys.stderr, flush=True)
 

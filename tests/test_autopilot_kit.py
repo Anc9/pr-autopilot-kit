@@ -413,6 +413,216 @@ class AutopilotKitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 GH_BOT.assert_outside_repo(bad_cfg, repo_root=ext_repo)
 
+    def test_p0_escalate_passes_configured_reviewer_role(self) -> None:
+        sha = "f" * 40
+        pr_overview = {
+            "number": 19,
+            "title": "feat(demo): fork change",
+            "url": "https://github.com/Acme/demo/pull/19",
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefName": "feat/fork",
+            "headRefOid": sha,
+            "baseRefName": "main",
+            "isCrossRepository": True,
+            "author": {"login": "outsider"},
+            "labels": [],
+            "changedFiles": 1,
+            "reviews": [],
+        }
+        base_pol = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        for configured_role, expected_role in (("custom-rev", "custom-rev"), ("", "reviewer")):
+            pol = json.loads(json.dumps(base_pol))
+            pol["repository"] = "Acme/demo"
+            if configured_role:
+                pol["review"]["reviewer_role"] = configured_role
+            else:
+                pol["review"].pop("reviewer_role", None)
+            bot_cmds: list[list[str]] = []
+
+            def _runner(cmd, **_kw):
+                cmd_list = list(cmd)
+                joined = " ".join(cmd_list)
+                if "gh pr view" in joined:
+                    return subprocess.CompletedProcess(cmd_list, 0, json.dumps(pr_overview), "")
+                if "issues/19/comments" in joined:
+                    return subprocess.CompletedProcess(cmd_list, 0, "[]", "")
+                if "pr-comment" in cmd_list:
+                    bot_cmds.append(cmd_list)
+                    return subprocess.CompletedProcess(cmd_list, 0, '{"ok": true}', "")
+                return subprocess.CompletedProcess(cmd_list, 0, "", "")
+
+            rc, res = PR_REV.run_autopilot(repo="Acme/demo", policy=pol, pr_number=19, runner=_runner)
+            self.assertEqual((rc, res["status"], res["reason"]), (0, "needs-human", "fork-pr"))
+            self.assertEqual(len(bot_cmds), 1)
+            as_idx = bot_cmds[0].index("--as")
+            self.assertEqual(bot_cmds[0][as_idx + 1], expected_role)
+
+    def test_p0_merge_gate_cli_honors_policy_bot_login_and_repo(self) -> None:
+        sha = "b" * 40
+        pol = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        pol["repository"] = "Acme/custom-repo"
+        pol["review"]["bot_login"] = "acme-reviewer[bot]"
+        pol_empty_repo = json.loads(json.dumps(pol))
+        pol_empty_repo["repository"] = ""
+
+        seen_repos: list[str] = []
+        active_reviewer = ["pr-reviewer[bot]"]
+
+        def _fake_pr_data(repo: str, _pr: int):
+            seen_repos.append(repo)
+            return (
+                {
+                    "state": "OPEN",
+                    "isDraft": False,
+                    "headRefOid": sha,
+                    "mergeable": "MERGEABLE",
+                    "mergeStateStatus": "CLEAN",
+                    "reviews": [
+                        {
+                            "author": {"login": active_reviewer[0]},
+                            "state": "APPROVED",
+                            "commit": {"oid": sha},
+                            "submittedAt": "2026-12-09T01:00:00Z",
+                        }
+                    ],
+                    "statusCheckRollup": [
+                        {
+                            "__typename": "CheckRun",
+                            "workflowName": "PR Check",
+                            "name": "PR Gate (pr-gate)",
+                            "status": "COMPLETED",
+                            "conclusion": "SUCCESS",
+                        }
+                    ],
+                },
+                "",
+            )
+
+        orig = (
+            MERGE_GATE.DEFAULT_REPO,
+            MERGE_GATE.fetch_pr_data,
+            MERGE_GATE.fetch_pr_guardrail_meta,
+            MERGE_GATE.fetch_pr_files,
+        )
+        try:
+            MERGE_GATE.DEFAULT_REPO = ""
+            MERGE_GATE.fetch_pr_data = _fake_pr_data
+            MERGE_GATE.fetch_pr_guardrail_meta = lambda _r, _p: (
+                {"baseRefName": "main", "isCrossRepository": False, "labels": [], "changedFiles": 1},
+                "",
+            )
+            MERGE_GATE.fetch_pr_files = lambda _r, _p: (
+                [{"filename": "app/main.py", "additions": 2, "deletions": 1}],
+                "",
+            )
+            with tempfile.TemporaryDirectory() as td:
+                pol_path = Path(td) / "policy.json"
+                pol_path.write_text(json.dumps(pol), encoding="utf-8")
+
+                # Negative: legacy default reviewer must be rejected when policy specifies acme-reviewer[bot]
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_bad = MERGE_GATE.main(["--pr", "7", "--policy", str(pol_path), "--json"])
+                out_bad = json.loads(buf.getvalue())
+                self.assertEqual(rc_bad, 1)
+                self.assertFalse(out_bad["ok"])
+                self.assertEqual(out_bad["repo"], "Acme/custom-repo")
+                self.assertTrue(any("acme-reviewer[bot]" in b for b in out_bad["blockers"]))
+
+                # Positive: configured reviewer passes without passing --repo explicitly
+                active_reviewer[0] = "acme-reviewer[bot]"
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_ok = MERGE_GATE.main(["--pr", "7", "--policy", str(pol_path), "--json"])
+                out_ok = json.loads(buf.getvalue())
+                self.assertEqual(rc_ok, 0)
+                self.assertTrue(out_ok["ok"])
+                self.assertEqual(seen_repos, ["Acme/custom-repo", "Acme/custom-repo"])
+
+                # Negative: missing policy file fails closed
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_miss = MERGE_GATE.main(["--pr", "7", "--policy", str(Path(td) / "missing.json"), "--json"])
+                self.assertEqual(rc_miss, 1)
+                self.assertTrue(any("failed to load policy" in b for b in json.loads(buf.getvalue())["blockers"]))
+
+                # Negative: empty repo fails closed
+                empty_path = Path(td) / "empty-repo.json"
+                empty_path.write_text(json.dumps(pol_empty_repo), encoding="utf-8")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_norepo = MERGE_GATE.main(["--pr", "7", "--policy", str(empty_path), "--json"])
+                self.assertEqual(rc_norepo, 1)
+                self.assertTrue(any("missing repository" in b for b in json.loads(buf.getvalue())["blockers"]))
+        finally:
+            (
+                MERGE_GATE.DEFAULT_REPO,
+                MERGE_GATE.fetch_pr_data,
+                MERGE_GATE.fetch_pr_guardrail_meta,
+                MERGE_GATE.fetch_pr_files,
+            ) = orig
+
+    def test_p0_release_sync_bare_cache_apply_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src"
+            bare = root / "bare.git"
+            src.mkdir()
+
+            def _git(cwd: Path, *args: str) -> None:
+                proc = subprocess.run(
+                    ["git", *args],
+                    cwd=str(cwd),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"git {args} failed: {proc.stderr or proc.stdout}")
+
+            _git(src, "init", "-b", "main")
+            _git(src, "config", "user.name", "Test Bot")
+            _git(src, "config", "user.email", "test-bot@example.com")
+            (src / "VERSION").write_bytes(b"1.0.0\n")
+            (src / "README.md").write_bytes(b"# Demo\n\nVersion: [VERSION](VERSION) (`1.0.0`)\n")
+            (src / "CHANGELOG.md").write_bytes(
+                b"# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2026-12-09\n\n### Added\n- init\n"
+            )
+            (src / ".autopilot").mkdir()
+            (src / ".autopilot" / "policy.json").write_bytes(
+                b'{"release": {"verify_scripts": ["check_ok.py"]}}\n'
+            )
+            (src / "check_ok.py").write_bytes(b"print('ok')\n")
+            _git(src, "add", ".")
+            _git(src, "commit", "-m", "chore: init")
+            _git(src, "tag", "v1.0.0")
+            _git(root, "clone", "--bare", str(src), str(bare))
+            _git(bare, "update-ref", "refs/remotes/origin/main", "refs/heads/main")
+
+            notes_file = root / "notes.json"
+            notes_file.write_text(json.dumps({"Fixed": ["修复 bare-cache 空路径崩溃"]}), encoding="utf-8")
+            rc, payload = RELEASE_SYNC._run_cli_internal(
+                [
+                    "apply",
+                    "--bare-cache",
+                    str(bare),
+                    "--no-fetch",
+                    "--pr",
+                    "1",
+                    "--title",
+                    "fix(release): repair bare cache receipt",
+                    "--notes-file",
+                    str(notes_file),
+                    "--date",
+                    "2026-12-09",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["version"], "1.0.1")
+            self.assertEqual(payload["checks_run"], ["check_ok.py"])
+
 
 if __name__ == "__main__":
     unittest.main()
