@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-09
+
+### Fixed
+- 修复 3 处 P0 缺陷：`pr_auto_review.py` 升级告警统一透传 `reviewer_role` 避免 `@owner` 通知被静默过滤；`merge_gate.py` 改为先加载策略并校验仓库与审阅 Bot 登录名；`release_sync.py` 返回隔离工作树实跑 `checks_run` 并防御 `repo_root=None`。
+- 加固边界与准确度：审阅行号上界校验、UTF-8 换行边界截断 diff、提交审阅后 GraphQL 同步重试、超时兜底、`+` refspec 兼容 force-push 分支、`cleanup_merged_branches.py` 解耦 `--sync-local` 与分支删除开关，以及 `pr_status_card.py` 单 Job 兼容与 `external-golden-drift` / `blocked-by-label` 状态收口。
+
+### Changed
+- 合并 `gh pr view` 单次 GraphQL 查询（`GH_PR_FULL_FIELDS`）、提前拦截 `block_labels`、`_snapshot_tree` 改用 `os.scandir`、`git rev-parse --git-dir` 单次查询并剪枝 `__pycache__` 清理。
+- 原地精简四大核心脚本（`release_sync.py`、`pr_status_card.py`、`pr_auto_review.py`、`_pr_autofix.py`），净减约 4,560 行（移除 `--bare-cache`，保留原 CLI、安全门禁与隔离工作树原子发版契约）。
+- 补强策略模板 `protected_paths`、`README.md` 双模式接入指南与 `templates/.github/workflows/` 细节（含 `pr-autopilot.yml` `concurrency.queue: max`），并补充对应离线回归单测。
+
 ## [1.1.0] - 2026-12-09
 
 ### Features
