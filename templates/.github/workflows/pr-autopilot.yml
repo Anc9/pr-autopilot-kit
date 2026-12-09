@@ -21,11 +21,6 @@ on:
         default: false
         type: boolean
 
-concurrency:
-  group: pr-autopilot-main
-  cancel-in-progress: false
-  queue: max
-
 permissions:
   contents: read
   pull-requests: write
@@ -33,7 +28,11 @@ permissions:
 jobs:
   autopilot:
     name: PR Auto-Review, Bounded Auto-Fix & Merge Gate (self-hosted)
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled' && github.event.workflow_run.conclusion != 'skipped') }}
+    concurrency:
+      group: pr-autopilot-${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.pr) || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_branch || github.run_id }}
+      cancel-in-progress: false
+      queue: max
     # 替换为目标仓库已注册的本机自托管 Runner 标签（须预装 gh、python、agy/codex 及外置 GitHub App 凭据）
     runs-on: [self-hosted, Windows, X64]
     timeout-minutes: 35

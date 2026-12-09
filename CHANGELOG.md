@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-12-09
+
+### Changed
+- 将模板 `templates/.github/workflows/pr-autopilot.yml` 的 `concurrency` 下沉至 `jobs.autopilot`，`group` 改为按 PR 号 / 分支名隔离（保留 `cancel-in-progress: false` 与 `queue: max`），并在 `if` 中跳过 `cancelled` / `skipped` 的 `PR Check` 回调，支持多 Runner 场景下不同 PR 并行审阅与合入、同一 PR 严格串行不丢单。
+
+### Fixed
+- 为 `scripts/merge_gate.py` 的 `execute_squash_merge` 增加 GitHub 瞬时竞态错误 `base branch was modified` 的有限退避重试（默认最多 3 次，保留 `--match-head-commit`，真实冲突或 `head` 漂移立即失败），降低多 PR 并行同秒合入时误报 `needs-human` 的概率。
+
 ## [1.2.1] - 2026-12-09
 
 ### Fixed

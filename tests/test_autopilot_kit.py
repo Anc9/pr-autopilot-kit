@@ -904,6 +904,51 @@ class AutopilotKitTests(unittest.TestCase):
             )
             self.assertEqual((rc_nc, res_nc["status"], len(synced)), (0, "synced-only", 1))
 
+    def test_parallel_autopilot_template_and_merge_base_race_retry(self) -> None:
+        from unittest import mock
+
+        ap_wf = (REPO_ROOT / "templates/.github/workflows/pr-autopilot.yml").read_text(encoding="utf-8")
+        self.assertNotIn("\nconcurrency:\n", ap_wf)
+        self.assertIn("\n    concurrency:\n", ap_wf)
+        self.assertNotIn("pr-autopilot-main", ap_wf)
+        self.assertIn("github.event.workflow_run.pull_requests[0].number", ap_wf)
+        self.assertIn("github.event.workflow_run.head_branch", ap_wf)
+        self.assertIn("cancel-in-progress: false", ap_wf)
+        self.assertIn("queue: max", ap_wf)
+        self.assertIn("conclusion != 'cancelled'", ap_wf)
+        self.assertIn("conclusion != 'skipped'", ap_wf)
+
+        sha = "d" * 40
+        sleeps: list[float] = []
+        seq = iter([
+            subprocess.CompletedProcess(["gh"], 1, "", "GraphQL: Base branch was modified. Review and try the merge again."),
+            subprocess.CompletedProcess(["gh"], 0, "Merged PR #12", ""),
+        ])
+        with mock.patch.object(MERGE_GATE.subprocess, "run", side_effect=lambda *_a, **_kw: next(seq)) as m_run:
+            ok, msg = MERGE_GATE.execute_squash_merge("Acme/demo", 12, sha, max_attempts=3, backoff_sec=1.5, sleep_fn=sleeps.append)
+        self.assertTrue(ok)
+        self.assertEqual(msg, "Merged PR #12")
+        self.assertEqual(m_run.call_count, 2)
+        self.assertEqual(sleeps, [1.5])
+        self.assertIn("--match-head-commit", m_run.call_args_list[0].args[0])
+
+        for fatal_err in ("Head branch was modified", "Pull request is not mergeable"):
+            sleeps.clear()
+            with mock.patch.object(MERGE_GATE.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 1, "", fatal_err)) as m_run:
+                ok, msg = MERGE_GATE.execute_squash_merge("Acme/demo", 12, sha, max_attempts=3, backoff_sec=1.0, sleep_fn=sleeps.append)
+            self.assertFalse(ok)
+            self.assertIn(fatal_err, msg)
+            self.assertEqual(m_run.call_count, 1)
+            self.assertEqual(sleeps, [])
+
+        sleeps.clear()
+        with mock.patch.object(MERGE_GATE.subprocess, "run", return_value=subprocess.CompletedProcess(["gh"], 1, "", "Base branch was modified.")) as m_run:
+            ok, msg = MERGE_GATE.execute_squash_merge("Acme/demo", 12, sha, max_attempts=3, backoff_sec=2.0, sleep_fn=sleeps.append)
+        self.assertFalse(ok)
+        self.assertIn("Base branch was modified", msg)
+        self.assertEqual(m_run.call_count, 3)
+        self.assertEqual(sleeps, [2.0, 4.0])
+
 
 if __name__ == "__main__":
     unittest.main()

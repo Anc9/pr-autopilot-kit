@@ -16,7 +16,8 @@ from pathlib import Path, PurePosixPath
 import subprocess
 _WIN_NO_WINDOW: dict[str, object] = {"startupinfo": subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)} if hasattr(subprocess, "STARTF_USESHOWWINDOW") else {}
 import sys
-from typing import Any, Sequence
+import time
+from typing import Any, Callable, Sequence
 
 DEFAULT_REPO = os.environ.get("GITHUB_REPOSITORY", "").strip()
 DEFAULT_REVIEWERS: frozenset[str] = frozenset({"pr-reviewer", "pr-reviewer[bot]"})
@@ -259,7 +260,23 @@ def fetch_pr_data(repo: str, pr_number: int) -> tuple[dict[str, Any] | None, str
     return _run_gh_json(cmd, "gh pr view")
 
 
-def execute_squash_merge(repo: str, pr_number: int, head_oid: str) -> tuple[bool, str]:
+_TRANSIENT_BASE_MERGE_RACE_MARKERS: tuple[str, ...] = ("base branch was modified",)
+
+
+def _is_transient_base_merge_race(message: str) -> bool:
+    low = (message or "").lower()
+    return any(marker in low for marker in _TRANSIENT_BASE_MERGE_RACE_MARKERS)
+
+
+def execute_squash_merge(
+    repo: str,
+    pr_number: int,
+    head_oid: str,
+    *,
+    max_attempts: int = 3,
+    backoff_sec: float = 2.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[bool, str]:
     cmd = [
         "gh",
         "pr",
@@ -272,25 +289,31 @@ def execute_squash_merge(repo: str, pr_number: int, head_oid: str) -> tuple[bool
         "--match-head-commit",
         head_oid,
     ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=DEFAULT_MERGE_TIMEOUT_SEC,
-            check=False,
-            **_WIN_NO_WINDOW
-        )
-    except subprocess.TimeoutExpired:
-        return False, f"gh pr merge timed out after {DEFAULT_MERGE_TIMEOUT_SEC}s"
-    except (FileNotFoundError, OSError) as exc:
-        return False, f"failed to invoke gh pr merge: {exc}"
-    if proc.returncode != 0:
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=DEFAULT_MERGE_TIMEOUT_SEC,
+                check=False,
+                **_WIN_NO_WINDOW
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"gh pr merge timed out after {DEFAULT_MERGE_TIMEOUT_SEC}s"
+        except (FileNotFoundError, OSError) as exc:
+            return False, f"failed to invoke gh pr merge: {exc}"
+        if proc.returncode == 0:
+            return True, (proc.stdout or "").strip()
         msg = (proc.stderr or proc.stdout).strip()
+        if attempt + 1 < attempts and _is_transient_base_merge_race(msg):
+            sleep_fn(backoff_sec * (attempt + 1))
+            continue
         return False, f"gh pr merge failed (rc={proc.returncode}): {msg}"
-    return True, (proc.stdout or "").strip()
+    return False, "gh pr merge failed after retries"
 
 
 def _normalize_repo_rel_path(raw: Any) -> tuple[str, str]:
