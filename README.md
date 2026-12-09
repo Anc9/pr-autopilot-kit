@@ -4,7 +4,7 @@
 
 **面向多 Agent 协作的通用、Fail-Closed 无人值守 GitHub PR 闭环套件**
 
-当前版本：[VERSION](VERSION)（`1.2.3`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
+当前版本：[VERSION](VERSION)（`1.3.0`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
 
 [![CI](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -54,7 +54,7 @@ flowchart LR
 ## 安全不变量（Fail-Closed）
 
 1. **凭据零入仓**：GitHub App `config.json` 与 `.pem` 私钥必须位于仓库根目录之外，令牌仅存活于单次调用内存，绝不写入 `.git/config` 或日志。
-2. **受保护元路径禁自动修复/合入**：修改 `.github/workflows/`、策略文件或拉取/门禁脚本的 PR（含重命名双端点与大小写无关匹配），即使 CI 与审阅全绿也会打 `needs-human` 并 `@owner` 等待人工合入。
+2. **受保护元路径禁自动修复/合入**：修改 `.github/workflows/`、策略文件或拉取/门禁脚本的 PR（含重命名双端点与大小写无关匹配），CI 或审阅未通过时会打红色 `needs-human`；若 CI、AI 审阅与合入门禁已全部通过、仅需人工点击合入，则打绿色 `ready-to-merge` 并 `@owner` 等待确认合入。
 3. **仅 `P0` 阻塞与有界循环**：默认仅必现崩溃、核心逻辑/协议错误、数据丢失、安全红线或 CI 失败（`P0`）阻塞合入；`P1`/`P2` 记入 `advisory_notes`；自动修复受持久化 HTML marker 硬上限约束，默认最多 2 轮。
 4. **精确提交绑定防竞态**：审阅 `APPROVE`/`REQUEST_CHANGES` 强绑定 `--commit-id <HEAD_SHA>`，合入强绑定 `gh pr merge --squash --delete-branch --match-head-commit <HEAD_SHA>`，新推送立即令旧批准失效。
 5. **纯发版直推最小白名单**：自动发版严格校验仅变更 `{VERSION, CHANGELOG.md, README.md 头部单行}` 且为纯 LF，禁止 `--force`；单独改 `README.md` 不会命中纯发版 PR 快道。

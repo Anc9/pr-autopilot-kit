@@ -77,6 +77,7 @@
         "wip"
       ],
       "escalation_label": "needs-human",
+      "ready_to_merge_label": "ready-to-merge",
       "protected_paths": [
         ".github/workflows/",
         ".autopilot/policy.json",

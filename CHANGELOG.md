@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-09
+
+### Features
+- 区分「异常需排查（`needs-human`）」与「全部通过待点合入（`ready-to-merge`）」：
+  - `scripts/merge_gate.py` 的 `evaluate_auto_merge_guardrails()` 新增 `manual_merge_only` 与可选配置项 `merge_gate.auto_merge.ready_to_merge_label`（默认 `ready-to-merge`），仅当护栏命中受保护元路径、改动规模阈值或 `auto_merge.enabled=false` 且无任何 fail-closed / Fork / 急停标签阻断时置为 `True`。
+  - `scripts/pr_auto_review.py` 在 `gate_v["ok"]` 与 `guard_v["manual_merge_only"]` 同时满足时返回 `status="ready-to-merge"`（`reason="protected-path-confirm"` / `"manual-merge-required"`），自动打绿色 `ready-to-merge`（`#0E8A16`）标签、移除遗留 `needs-human` 标签并发送「已就绪待合入」评论；反之若门禁未过或发生异常，仍打红色 `needs-human` 并清除遗留 `ready-to-merge` 标签。
+  - `scripts/ci/pr_status_card.py` 新增 `ready` 状态（青绿色 `#0f766e` 节点、`✅ 待点合入`、`审阅与门禁已通过，等待点击合入`、`待确认项` 提示行），并在手动合入后由 `apply_release_sync()` 平滑收敛至 `已合入`。
+
 ## [1.2.3] - 2026-12-09
 
 ### Fixed

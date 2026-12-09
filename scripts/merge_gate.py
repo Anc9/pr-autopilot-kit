@@ -454,6 +454,7 @@ def evaluate_auto_merge_guardrails(
 ) -> dict[str, Any]:
     """Evaluate unattended auto-merge blast-radius, label, fork, and protected-path rails (fail-closed)."""
     blockers: list[str] = []
+    manual_confirm_reasons: list[str] = []
     protected_hits: list[str] = []
     label_hits: list[str] = []
 
@@ -462,8 +463,10 @@ def evaluate_auto_merge_guardrails(
     if not isinstance(am_cfg, dict):
         return {
             "ok": False,
+            "manual_merge_only": False,
             "dry_run": False,
             "escalation_label": "needs-human",
+            "ready_to_merge_label": "ready-to-merge",
             "changed_files_count": 0,
             "prod_changed_lines": 0,
             "protected_hits": [],
@@ -474,8 +477,9 @@ def evaluate_auto_merge_guardrails(
     enabled = am_cfg.get("enabled")
     dry_run = bool(am_cfg.get("dry_run", False))
     escalation_label = str(am_cfg.get("escalation_label") or "needs-human").strip() or "needs-human"
+    ready_to_merge_label = str(am_cfg.get("ready_to_merge_label") or "ready-to-merge").strip() or "ready-to-merge"
     if enabled is not True:
-        blockers.append("auto_merge is disabled in policy")
+        manual_confirm_reasons.append("auto_merge is disabled in policy")
 
     default_branch = str(policy.get("default_branch") or "main").strip() or "main"
     base_ref = str(pr_meta.get("baseRefName") or "").strip()
@@ -570,21 +574,24 @@ def evaluate_auto_merge_guardrails(
 
         if protected_hits:
             uniq_hits = sorted(set(protected_hits))
-            blockers.append(f"touches protected meta-path(s): {', '.join(uniq_hits)}")
+            manual_confirm_reasons.append(f"touches protected meta-path(s): {', '.join(uniq_hits)}")
         if max_files and files_count > max_files:
-            blockers.append(f"changed files {files_count} exceeds auto-merge cap {max_files}")
+            manual_confirm_reasons.append(f"changed files {files_count} exceeds auto-merge cap {max_files}")
         if max_prod_lines and prod_lines > max_prod_lines:
-            blockers.append(f"non-test/doc changed lines {prod_lines} exceeds auto-merge cap {max_prod_lines}")
+            manual_confirm_reasons.append(f"non-test/doc changed lines {prod_lines} exceeds auto-merge cap {max_prod_lines}")
 
+    all_blockers = [*blockers, *manual_confirm_reasons]
     return {
-        "ok": len(blockers) == 0,
+        "ok": len(all_blockers) == 0,
+        "manual_merge_only": bool(manual_confirm_reasons) and len(blockers) == 0,
         "dry_run": dry_run,
         "escalation_label": escalation_label,
+        "ready_to_merge_label": ready_to_merge_label,
         "changed_files_count": files_count,
         "prod_changed_lines": prod_lines,
         "protected_hits": sorted(set(protected_hits)),
         "label_hits": sorted(set(label_hits)),
-        "blockers": blockers,
+        "blockers": all_blockers,
     }
 
 

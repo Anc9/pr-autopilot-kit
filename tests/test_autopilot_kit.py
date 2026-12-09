@@ -1041,6 +1041,109 @@ class AutopilotKitTests(unittest.TestCase):
         self.assertTrue(any("cid=cid-noop" in b and "protected file edit" in b for b in info["blockers"]))
         self.assertIn("cid=cid-noop", err_buf.getvalue())
 
+    def test_ready_to_merge_distinguished_from_needs_human(self) -> None:
+        from unittest import mock
+
+        policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        meta_ok = {"baseRefName": "main", "isCrossRepository": False, "labels": [], "changedFiles": 1}
+        prot_files = [{"filename": ".github/workflows/ci.yml", "additions": 2, "deletions": 1}]
+        norm_files = [{"filename": "app/demo.py", "additions": 2, "deletions": 1}]
+
+        g_prot = MERGE_GATE.evaluate_auto_merge_guardrails(meta_ok, prot_files, policy)
+        self.assertFalse(g_prot["ok"])
+        self.assertTrue(g_prot["manual_merge_only"])
+        self.assertEqual(g_prot["ready_to_merge_label"], "ready-to-merge")
+
+        pol_disabled = json.loads(json.dumps(policy))
+        pol_disabled["merge_gate"]["auto_merge"]["enabled"] = False
+        g_dis = MERGE_GATE.evaluate_auto_merge_guardrails(meta_ok, norm_files, pol_disabled)
+        self.assertFalse(g_dis["ok"])
+        self.assertTrue(g_dis["manual_merge_only"])
+
+        pol_cap = json.loads(json.dumps(policy))
+        pol_cap["merge_gate"]["auto_merge"]["max_changed_files"] = 1
+        g_cap = MERGE_GATE.evaluate_auto_merge_guardrails({**meta_ok, "changedFiles": 2}, [*norm_files, {"filename": "app/b.py", "additions": 1, "deletions": 0}], pol_cap)
+        self.assertFalse(g_cap["ok"])
+        self.assertTrue(g_cap["manual_merge_only"])
+
+        # Hard blockers (fork, hold label, or mixed with protected path) must stay manual_merge_only=False
+        self.assertFalse(MERGE_GATE.evaluate_auto_merge_guardrails({**meta_ok, "isCrossRepository": True}, prot_files, policy)["manual_merge_only"])
+        self.assertFalse(MERGE_GATE.evaluate_auto_merge_guardrails({**meta_ok, "labels": [{"name": "hold"}]}, prot_files, policy)["manual_merge_only"])
+        pol_empty = json.loads(json.dumps(policy))
+        pol_empty["merge_gate"]["auto_merge"]["protected_paths"] = []
+        self.assertFalse(MERGE_GATE.evaluate_auto_merge_guardrails(meta_ok, norm_files, pol_empty)["manual_merge_only"])
+
+        # run_autopilot: gate passed + protected path only -> ready-to-merge (adds green label, clears stale needs-human)
+        sha = "e" * 40
+        bot = policy["review"]["bot_login"]
+        base_pr = {
+            "number": 88,
+            "title": "fix(ci): isolate creds",
+            "url": "https://github.com/Acme/demo/pull/88",
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefName": "fix/creds",
+            "headRefOid": sha,
+            "baseRefName": "main",
+            "isCrossRepository": False,
+            "author": {"login": "Acme"},
+            "labels": [{"name": "needs-human"}],
+            "changedFiles": 1,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviews": [{"author": {"login": bot}, "state": "APPROVED", "commit": {"oid": sha}, "submittedAt": "2026-12-09T07:00:00Z"}],
+            "statusCheckRollup": [{"__typename": "CheckRun", "workflowName": "PR Check", "name": "PR Gate (pr-gate)", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        cmds: list[list[str]] = []
+        posted_bodies: list[str] = []
+
+        def _fake_runner(cmd, **_kw):
+            c = list(cmd)
+            cmds.append(c)
+            if "--body-file" in c:
+                posted_bodies.append(Path(c[c.index("--body-file") + 1]).read_text(encoding="utf-8"))
+            if c[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(c, 0, json.dumps(base_pr), "")
+            if "issues/88/comments" in " ".join(c):
+                return subprocess.CompletedProcess(c, 0, "[]", "")
+            return subprocess.CompletedProcess(c, 0, "", "")
+
+        with mock.patch.object(PR_REV.merge_gate, "fetch_pr_data", return_value=(base_pr, "")), \
+             mock.patch.object(PR_REV.merge_gate, "fetch_pr_files", return_value=(prot_files, "")):
+            rc, res = PR_REV.run_autopilot(repo="Acme/demo", policy=policy, repo_root=REPO_ROOT, pr_number=88, runner=_fake_runner, sleep_fn=lambda _s: None)
+        self.assertEqual((rc, res["status"], res.get("reason")), (0, "ready-to-merge", "protected-path-confirm"), res)
+        self.assertTrue(any(c[:4] == ["gh", "label", "create", "ready-to-merge"] and "0E8A16" in c for c in cmds))
+        self.assertTrue(any("--add-label" in c and "ready-to-merge" in c for c in cmds))
+        self.assertTrue(any("--remove-label" in c and "needs-human" in c for c in cmds))
+        self.assertTrue(any("已就绪待合入" in b and "直接点击 Merge" in b for b in posted_bodies))
+
+        # run_autopilot: gate NOT passed (CONFLICTING) + protected path -> stays needs-human and strips stale ready-to-merge
+        dirty_pr = {**base_pr, "labels": [{"name": "ready-to-merge"}], "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY"}
+        cmds.clear()
+        with mock.patch.object(PR_REV.merge_gate, "fetch_pr_data", return_value=(dirty_pr, "")), \
+             mock.patch.object(PR_REV.merge_gate, "fetch_pr_files", return_value=(prot_files, "")):
+            rc2, res2 = PR_REV.run_autopilot(repo="Acme/demo", policy=policy, repo_root=REPO_ROOT, pr_number=88, runner=_fake_runner, sleep_fn=lambda _s: None)
+        self.assertEqual((rc2, res2["status"], res2.get("reason")), (0, "needs-human", "guardrail-blocked"), res2)
+        self.assertTrue(any("--add-label" in c and "needs-human" in c for c in cmds))
+        self.assertTrue(any("--remove-label" in c and "ready-to-merge" in c for c in cmds))
+
+        # Status card rendering, persistence round-trip, and transition after manual merge
+        st = STATUS_CARD.make_initial_state(88, head_sha=sha)
+        STATUS_CARD.apply_pr_check(st, head_sha=sha, linux_result="success", win_result="success")
+        STATUS_CARD.apply_autopilot_end(st, res)
+        self.assertEqual(st["headline_state"], "ready")
+        self.assertIn("等待点击合入", st["headline"])
+        self.assertEqual(st["stages"]["merge_gate"]["state"], "ready")
+        self.assertEqual(st["stages"]["merge_gate"]["badge"], "待点合入")
+        md = STATUS_CARD.render_card_markdown(st)
+        self.assertIn("**待确认项**", md)
+        self.assertNotIn("**阻断摘要**", md)
+        self.assertNotIn("需人工介入", md)
+        self.assertEqual(STATUS_CARD.decode_state(md, 88)["headline_state"], "ready")
+        STATUS_CARD.apply_release_sync(st, 88, {"status": "ok", "releases": [{"pr": 88, "tag": "v2.31.0"}]})
+        self.assertEqual(st["stages"]["merge_gate"]["state"], "ok")
+        self.assertEqual(st["stages"]["merge_gate"]["badge"], "已合入")
+
 
 if __name__ == "__main__":
     unittest.main()

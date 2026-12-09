@@ -29,9 +29,9 @@ CARD_MARKER_PREFIX = "<!-- pr-loop-card:v1:pr="
 STATE_COMMENT_RE = re.compile(r"<!--\s*pr-loop-state:([A-Za-z0-9_-]+=*)\s*-->")
 LOCAL_PATH_RE = re.compile(r"\b[A-Za-z]:[/\\][^\s,;\"')`]+")
 TRUSTED_AUTHORS: frozenset[str] = frozenset({"github-actions[bot]", "github-actions"})
-VALID_STATES: frozenset[str] = frozenset({"ok", "run", "warn", "fail", "skip", "wait"})
+VALID_STATES: frozenset[str] = frozenset({"ok", "run", "ready", "warn", "fail", "skip", "wait"})
 STAGE_KEYS: tuple[str, ...] = ("pr_check", "ai_review", "autofix", "merge_gate", "release_sync", "local_sync")
-ICONS: dict[str, str] = {"ok": "✅", "run": "🔄", "warn": "⚠️", "fail": "❌", "skip": "⏭️", "wait": "⏳"}
+ICONS: dict[str, str] = {"ok": "✅", "run": "🔄", "ready": "✅", "warn": "⚠️", "fail": "❌", "skip": "⏭️", "wait": "⏳"}
 CANCELLED_CONCLUSIONS: frozenset[str] = frozenset({"CANCELLED", "SKIPPED", "STALE"})
 MAX_STATE_BYTES = 16384
 MAX_HISTORY = 12
@@ -253,6 +253,7 @@ def _finish(state: dict[str, Any], ts: str) -> bool:
         (bool(state.get("merged")) or mg == "ok", "run", f"{'纯发版快道已自动合入' if state.get('merge_mode') == 'fast-track' else ('已自动 Squash 合入' if state.get('merge_mode') == 'auto' else '已合入 main')}，等待自动发版归档"),
         (af == "run", "run", "Auto-Fix 正在评估/执行自动修复"),
         (rv == "run", "run", "AI 只读审阅执行中"),
+        (mg == "ready", "ready", "纯发版快道 CI 已通过，等待点击合入" if state.get("fast_track") else "审阅与门禁已通过，等待点击合入"),
         (mg == "warn", "warn", f"需人工介入：{st['merge_gate']['badge']}"),
         (mg == "fail", "fail", f"合入门禁异常：{st['merge_gate']['badge']}"),
         (af == "warn" and "已推送" in st["autofix"]["badge"], "run", f"已推送第 {state['autofix_round']}/{state['autofix_max']} 轮自动修复，等待下一轮 CI"),
@@ -412,6 +413,14 @@ def apply_autopilot_end(state: dict[str, Any], result: dict[str, Any] | None, *,
         _set(state, "autofix", "warn", f"已推送 {rmeta}", f"触发源 {trig} · agy 沙盒修复并通过本地校验{hint}，等待下一轮 CI", sub=f"已推 {rmeta}", meta=rmeta + (f" ({af_dur})" if af_dur else ""), rid=run_id, url=run_url, ts=ts)
         _set(state, "merge_gate", "wait", "等待重跑", f"等待修复提交 {fix_head[:7]} 重新触发 PR Check", sub="待重跑", ts=ts)
         _log(state, ts, "Auto-Fix", "warn", f"推送第 {rmeta} 轮 ({trig}{hint})", run_id, run_url)
+    elif status == "ready-to-merge":
+        state["blockers"] = blockers
+        first = blockers[0] if blockers else reason or "manual-merge-required"
+        _set_review_action(state, action, rm, rev_dur, run_id, run_url, ts)
+        if state["autofix_round"] > 0:
+            _set(state, "autofix", "ok", f"已收敛 {rmeta}", f"经 {state['autofix_round']} 轮有界自动修复后通过审阅与门禁", meta=rmeta, ts=ts)
+        _set(state, "merge_gate", "ready", "待点合入", f"已通过 CI、AI 审阅与门禁，直接点击合入即可 · {first}", sub="待点合入", meta="ready-to-merge", rid=run_id, url=run_url, ts=ts)
+        _log(state, ts, "PR Autopilot", "ready", f"ready-to-merge ({reason or 'manual-confirm'})", run_id, run_url)
     elif status == "dry-run-ready":
         state["blockers"] = []
         _set_review_action(state, action, rm, rev_dur, run_id, run_url, ts)
@@ -578,13 +587,13 @@ def render_mermaid(state: dict[str, Any]) -> str:
     else:
         lines.extend([f'  S2 --> S3["{lbl("3. AI 审阅", "ai_review")}"]', f'  S3 --> S4["{lbl("4. 合入门禁", "merge_gate")}"]'])
     lines.extend([f'  S4 --> S5["{lbl("5. 自动发版", "release_sync")}"]', f'  S5 --> S6["{lbl("6. 本地同步", "local_sync")}"]', f'  S2 -. ci-fail .-> AF["{lbl("Auto-Fix", "autofix")}"]', "  S3 -. P0 .-> AF", "  AF -. push .-> S2"])
-    for cls, colors in (("ok", "#1a7f37,#2da44e,#ffffff"), ("run", "#0969da,#218bff,#ffffff"), ("warn", "#9a6700,#d29922,#ffffff"), ("fail", "#cf222e,#f85149,#ffffff"), ("skip", "#57606a,#8b949e,#ffffff"), ("wait", "#24292f,#6e7781,#d0d7de")):
+    for cls, colors in (("ok", "#1a7f37,#2da44e,#ffffff"), ("run", "#0969da,#218bff,#ffffff"), ("ready", "#0f766e,#14b8a6,#ffffff"), ("warn", "#9a6700,#d29922,#ffffff"), ("fail", "#cf222e,#f85149,#ffffff"), ("skip", "#57606a,#8b949e,#ffffff"), ("wait", "#24292f,#6e7781,#d0d7de")):
         f_c, s_c, t_c = colors.split(",")
         lines.append(f"  classDef {cls} fill:{f_c},stroke:{s_c},color:{t_c};")
     buckets: dict[str, list[str]] = {"ok": ["S1"]}
     for nid, k in (("S2", "pr_check"), ("S3", "ai_review"), ("S4", "merge_gate"), ("S5", "release_sync"), ("S6", "local_sync"), ("AF", "autofix")):
         buckets.setdefault(st[k]["state"] if st[k]["state"] in VALID_STATES else "wait", []).append(nid)
-    for cls in ("ok", "run", "warn", "fail", "skip", "wait"):
+    for cls in ("ok", "run", "ready", "warn", "fail", "skip", "wait"):
         if ids := buckets.get(cls):
             lines.append(f"  class {','.join(ids)} {cls};")
     return "\n".join([*lines, "```"])
@@ -603,7 +612,8 @@ def render_card_markdown(state: dict[str, Any], *, include_state_markers: bool =
         f"> **当前结论**：{ICONS.get(state.get('headline_state', 'wait'), '⏳')} {_md(state.get('headline', ''), 160)} · **Auto-Fix**：`{state.get('autofix_round', 0)}/{state.get('autofix_max', DEFAULT_MAX_ROUNDS)}` · **更新时间**：`{upd}`",
     ])
     if blockers := state.get("blockers") or []:
-        lines.extend([">", "> **阻断摘要**：" + "；".join(_md(b, 140) for b in blockers[:MAX_BLOCKERS])])
+        note_lbl = "待确认项" if state.get("headline_state") == "ready" else "阻断摘要"
+        lines.extend([">", f"> **{note_lbl}**：" + "；".join(_md(b, 140) for b in blockers[:MAX_BLOCKERS])])
     lines.extend(["", render_mermaid(state), "", "| 阶段 | 状态 | 详情 | 耗时 / 指标 | 日志 |", "| --- | --- | --- | --- | --- |", f"| 1. 提 PR | ✅ 已创建 | {title_pr}{sha_s} | — | — |"])
     for label, key in (("2. PR Check", "pr_check"), ("3. AI 审阅", "ai_review"), ("4. Auto-Fix", "autofix"), ("5. 合入门禁", "merge_gate"), ("6. 自动发版", "release_sync"), ("7. 本地同步", "local_sync")):
         s = state["stages"][key]

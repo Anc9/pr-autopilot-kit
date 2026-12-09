@@ -363,17 +363,26 @@ def comment_marker(pr_number: int, head_sha: str, status: str) -> str:
     return f"<!-- pr-autopilot:pr={pr_number}:sha={head_sha}:status={re.sub(r'[^a-zA-Z0-9._-]', '_', status.strip() or 'unknown')} -->"
 
 
-def format_escalation_comment(pr_number: int, head_sha: str, status: str, blockers: Sequence[str], *, run_url: str = "", dry_run: bool = False, mention_login: str = "") -> str:
+def format_escalation_comment(pr_number: int, head_sha: str, status: str, blockers: Sequence[str], *, run_url: str = "", dry_run: bool = False, ready_to_merge: bool = False, mention_login: str = "") -> str:
     short = head_sha[:12] if head_sha else "unknown"
     mention = f"@{m} " if (not dry_run and (m := mention_login.strip().lstrip("@"))) else ""
-    heading = f"### PR Autopilot 演练就绪：`dry-run-ready` (`{short}`)" if dry_run else f"### PR Autopilot 已暂停：`{status}` (`{short}`)"
-    intro = "全部 CI 检查、精确 SHA 的审阅 Bot 批准与自动合入护栏均已通过；因当前为 `dry_run` 模式，未执行合入。" if dry_run else f"{mention}无人值守 PR 闭环已按保守策略停止（fail-closed），需人工确认："
+    if dry_run:
+        heading = f"### PR Autopilot 演练就绪：`dry-run-ready` (`{short}`)"
+        intro = "全部 CI 检查、精确 SHA 的审阅 Bot 批准与自动合入护栏均已通过；因当前为 `dry_run` 模式，未执行合入。"
+    elif ready_to_merge:
+        heading = f"### PR Autopilot 已就绪待合入：`ready-to-merge` (`{short}`)"
+        intro = f"{mention}全部 CI 检查、精确 SHA 的 AI 审阅批准与合入门禁均已通过；因命中仅需人工点击合入的策略规则，未自动合并，确认后直接点击 Merge 即可："
+    else:
+        heading = f"### PR Autopilot 已暂停：`{status}` (`{short}`)"
+        intro = f"{mention}无人值守 PR 闭环已按保守策略停止（fail-closed），需人工确认："
     lines = [comment_marker(pr_number, head_sha, status), heading, "", intro]
     if blockers:
         lines.extend(["", *(f"- {b}" for b in blockers)])
     if run_url:
         lines.extend(["", f"- 运行日志：{run_url}"])
-    if not dry_run:
+    if ready_to_merge:
+        lines.extend(["", "无需重新审阅或推送新提交；如需长期暂缓合入，请添加 `hold` / `do-not-merge` 标签。"])
+    elif not dry_run:
         lines.extend(["", "处理完成后请推送新提交（或经人工复核后手动合入）。如需长期暂停本 PR 的自动合入，请添加 `hold` / `do-not-merge` 标签。"])
     return "\n".join(lines).strip() + "\n"
 
@@ -669,10 +678,10 @@ def post_idempotent_comment(repo: str, pr_number: int, head_sha: str, status: st
     return ok
 
 
-def ensure_and_add_label(repo: str, pr_number: int, label: str, *, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> None:
+def ensure_and_add_label(repo: str, pr_number: int, label: str, *, color: str = "B60205", description: str = "Auto-merge paused by PR Autopilot; requires human decision", runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> None:
     if not label:
         return
-    runner(["gh", "label", "create", label, "-R", repo, "--color", "B60205", "--description", "Auto-merge paused by PR Autopilot; requires human decision", "--force"], timeout=20)
+    runner(["gh", "label", "create", label, "-R", repo, "--color", color, "--description", description, "--force"], timeout=20)
     runner(["gh", "pr", "edit", str(pr_number), "-R", repo, "--add-label", label], timeout=20)
 
 
@@ -681,13 +690,13 @@ def remove_label_if_present(repo: str, pr_number: int, existing_labels: Sequence
         runner(["gh", "pr", "edit", str(pr_number), "-R", repo, "--remove-label", label], timeout=20)
 
 
-def escalate_needs_human(repo: str, pr_number: int, head_sha: str, status: str, blockers: Sequence[str], *, label: str = "needs-human", run_url: str = "", mention_login: str | None = None, assign_owner: bool = True, bot_role: str = "reviewer", gh_bot_path: Path = DEFAULT_GH_BOT_PATH, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> None:
-    ensure_and_add_label(repo, pr_number, label, runner=runner)
+def escalate_needs_human(repo: str, pr_number: int, head_sha: str, status: str, blockers: Sequence[str], *, label: str = "needs-human", label_color: str = "B60205", label_description: str = "Auto-merge paused by PR Autopilot; requires human decision", ready_to_merge: bool = False, run_url: str = "", mention_login: str | None = None, assign_owner: bool = True, bot_role: str = "reviewer", gh_bot_path: Path = DEFAULT_GH_BOT_PATH, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> None:
+    ensure_and_add_label(repo, pr_number, label, color=label_color, description=label_description, runner=runner)
     default_owner = repo.split("/", 1)[0].strip() if "/" in repo else ""
     target = (default_owner if mention_login is None else str(mention_login)).strip().lstrip("@")
     if assign_owner and target:
         runner(["gh", "pr", "edit", str(pr_number), "-R", repo, "--add-assignee", target], timeout=20)
-    body = format_escalation_comment(pr_number, head_sha, status, blockers, run_url=run_url, mention_login=target)
+    body = format_escalation_comment(pr_number, head_sha, status, blockers, run_url=run_url, ready_to_merge=ready_to_merge, mention_login=target)
     post_idempotent_comment(repo, pr_number, head_sha, status, body, bot_role=bot_role, gh_bot_path=gh_bot_path, runner=runner)
 
 
@@ -725,6 +734,7 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
     blocking_cats = list(rev_cfg.get("blocking_categories") or [])
     am_cfg = ((policy.get("merge_gate") or {}).get("auto_merge")) or {}
     esc_label = str(am_cfg.get("escalation_label") or "needs-human").strip() or "needs-human"
+    ready_label = str(am_cfg.get("ready_to_merge_label") or "ready-to-merge").strip() or "ready-to-merge"
     effective_dry_run = bool(dry_run_override) or bool(am_cfg.get("dry_run", False))
 
     expected_sha, wf_conclusion, wf_run_id, run_url = "", "SUCCESS", "", ""
@@ -756,13 +766,26 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
     if expected_sha and expected_sha != head_sha:
         return 0, {"status": "skipped", "pr": pr_number, "reason": f"superseded: workflow_run head={expected_sha[:12]}, current head={head_sha[:12]}"}
 
-    def _pause(reason: str, blockers: Sequence[str], **extra: Any) -> tuple[int, dict[str, Any]]:
+    def _clear_other_label(meta_obj: dict[str, Any], target_label: str, added_label: str) -> None:
+        if target_label and target_label.lower() != added_label.lower():
+            remove_label_if_present(repo, pr_number, merge_gate._extract_label_names(meta_obj.get("labels")), target_label, runner=runner)
+
+    def _pause(reason: str, blockers: Sequence[str], *, meta_obj: dict[str, Any] | None = None, **extra: Any) -> tuple[int, dict[str, Any]]:
         bl = list(blockers)
+        _clear_other_label(meta_obj or pr_meta, ready_label, esc_label)
         escalate_needs_human(repo, pr_number, head_sha, reason, bl, label=esc_label, run_url=run_url, bot_role=reviewer_role, runner=runner)
         return 0, {"status": "needs-human", "reason": reason, "pr": pr_number, "head_sha": head_sha, **extra, "blockers": bl}
 
-    def _fail(err_status: str, blockers: Sequence[str]) -> tuple[int, dict[str, Any]]:
+    def _ready_to_merge(reasons: Sequence[str], *, meta_obj: dict[str, Any], guardrails: dict[str, Any], **extra: Any) -> tuple[int, dict[str, Any]]:
+        bl = list(reasons)
+        reason = "protected-path-confirm" if guardrails.get("protected_hits") and len(bl) == 1 else "manual-merge-required"
+        _clear_other_label(meta_obj, esc_label, ready_label)
+        escalate_needs_human(repo, pr_number, head_sha, "ready-to-merge", bl, label=ready_label, label_color="0E8A16", label_description="All checks and AI review passed; ready for manual merge", ready_to_merge=True, run_url=run_url, bot_role=reviewer_role, runner=runner)
+        return 0, {"status": "ready-to-merge", "reason": reason, "pr": pr_number, "head_sha": head_sha, **extra, "guardrails": guardrails, "blockers": bl}
+
+    def _fail(err_status: str, blockers: Sequence[str], *, meta_obj: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         bl = list(blockers)
+        _clear_other_label(meta_obj or pr_meta, ready_label, esc_label)
         escalate_needs_human(repo, pr_number, head_sha, err_status, bl, label=esc_label, run_url=run_url, bot_role=reviewer_role, runner=runner)
         return 1, {"status": err_status, "pr": pr_number, "head_sha": head_sha, "blockers": bl}
 
@@ -876,15 +899,19 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
         return _fail("merge-error", [b for b in (gm_err, pf_err) if b])
     guard_v = merge_gate.evaluate_auto_merge_guardrails(guard_meta, pr_files, policy)
     if not guard_v["ok"]:
-        return _pause("guardrail-blocked", guard_v["blockers"], review_action=review_action, guardrails=guard_v)
+        if gate_v["ok"] and bool(guard_v.get("manual_merge_only")):
+            return _ready_to_merge(guard_v["blockers"], meta_obj=guard_meta, guardrails=guard_v, review_action=review_action)
+        return _pause("guardrail-blocked", guard_v["blockers"], meta_obj=guard_meta, review_action=review_action, guardrails=guard_v)
     if not gate_v["ok"]:
-        return _pause("merge-blocked", gate_v["blockers"], review_action=review_action)
+        return _pause("merge-blocked", gate_v["blockers"], meta_obj=guard_meta, review_action=review_action)
     if effective_dry_run:
         body = format_escalation_comment(pr_number, head_sha, "dry-run-ready", [f"changed_files={guard_v['changed_files_count']}, prod_changed_lines={guard_v['prod_changed_lines']}", f"checks={gate_v['checks_passed']}/{gate_v['checks_total']}"], run_url=run_url, dry_run=True)
         post_idempotent_comment(repo, pr_number, head_sha, "dry-run-ready", body, bot_role=reviewer_role, runner=runner)
         return 0, {"status": "dry-run-ready", "pr": pr_number, "head_sha": head_sha, "review_action": review_action, "merged": False, "would_merge": True}
 
-    remove_label_if_present(repo, pr_number, merge_gate._extract_label_names(guard_meta.get("labels")), esc_label, runner=runner)
+    existing_guard_labels = merge_gate._extract_label_names(guard_meta.get("labels"))
+    remove_label_if_present(repo, pr_number, existing_guard_labels, esc_label, runner=runner)
+    remove_label_if_present(repo, pr_number, existing_guard_labels, ready_label, runner=runner)
     if fast_track:
         ft_body = f"{comment_marker(pr_number, head_sha, 'release-fast-track')}\n### PR Autopilot 纯发版快道：`release-fast-track` (`{head_sha[:12]}`)\n\n已确认为纯发版 PR（{ft_reason}），按策略跳过 AI 审阅；`PR Check` 全部通过（`{gate_v['checks_passed']}/{gate_v['checks_total']}`），即将执行 Squash 自动合入（`--match-head-commit`）。\n"
         post_idempotent_comment(repo, pr_number, head_sha, "release-fast-track", ft_body, bot_role=reviewer_role, runner=runner)
@@ -907,7 +934,8 @@ def _write_step_summary(result: dict[str, Any]) -> None:
     if result.get("round") and result.get("max_rounds"):
         lines.append(f"- **Auto-Fix Round**: `{result['round']}/{result['max_rounds']}` (`{result.get('trigger', '')}`)")
     if blockers := result.get("blockers") or []:
-        lines.extend(["- **Blockers**:", *(f"  - {b}" for b in blockers)])
+        sec_title = "Confirmation Notes" if result.get("status") == "ready-to-merge" else "Blockers"
+        lines.extend([f"- **{sec_title}**:", *(f"  - {b}" for b in blockers)])
     try:
         with open(path, "a", encoding="utf-8", newline="\n") as fh:
             fh.write("\n".join(lines) + "\n")
