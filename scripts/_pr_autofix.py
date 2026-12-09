@@ -64,8 +64,11 @@ def _run_cmd_safe(runner: Callable[..., subprocess.CompletedProcess[str]], cmd: 
         return None, f"{label} failed to launch: {exc}"
 
 
-def _build_agy_cmd(agy_bin: str, *, mode: str, model: str, effort: str, add_dir: Path, timeout_sec: int, print_msg: str, schema_path: Path | None = None) -> list[str]:
-    cmd = [agy_bin, "--model", model, "--mode", mode, "--sandbox", "--add-dir", str(add_dir), "--output-format", "json"]
+def _build_agy_cmd(agy_bin: str, *, mode: str, model: str, effort: str, add_dir: Path, timeout_sec: int, print_msg: str, schema_path: Path | None = None, settings_path: Path | None = None) -> list[str]:
+    cmd = [agy_bin, "--model", model, "--mode", mode, "--sandbox", "--add-dir", str(add_dir)]
+    if settings_path is not None:
+        cmd.extend(["--settings", str(settings_path)])
+    cmd.extend(["--output-format", "json"])
     if schema_path is not None:
         cmd.extend(["--json-schema", str(schema_path)])
     cmd.extend(["--print-timeout", f"{timeout_sec}s"])
@@ -250,11 +253,62 @@ def build_autofix_prompt(*, pr_number: int, title: str, head_sha: str, round_num
         "3. Keep `.py`, `.md`, `.json`, `.yml`, `.yaml` files strictly **UTF-8 without BOM** and **LF (`\\n`)** line endings.\n"
         "4. Respect the repository's existing dependency policy and runtime constraints.\n"
         "5. Do NOT weaken assertions, delete tests, or suppress real lint checks to hide a bug.\n"
-        f"6. Shell execution is restricted by `--sandbox`; edit files directly. The harness will run `{verify_cmd_display}`, verify the diff, commit, and push automatically.\n"
+        "6. Shell/command tools are disabled in headless auto-fix mode (do NOT invoke Bash or any terminal command, even read-only ones); use ONLY built-in file read/search/edit tools. "
+        f"The harness will run `{verify_cmd_display}`, verify the diff, commit, and push automatically.\n"
         "7. If a real fix requires editing a protected path or human product decision, exit WITHOUT editing files and explain why.\n\n"
         f"## PR Changed Files ({len(changed_files)})\n{files_md}\n\n"
         f"## Failure Evidence\n```text\n{failure_context.strip()}\n```\n"
     )
+
+
+def _compact_snippet(raw: Any, limit: int, *, tail: bool = False, both: bool = False) -> str:
+    txt = re.sub(r"\s+", " ", _ANSI_RE.sub("", str(raw or ""))).strip()
+    if len(txt) <= limit:
+        return txt
+    if both:
+        head_n = limit // 2
+        return f"{txt[:head_n]} ... {txt[-(limit - head_n):]}"
+    return f"...{txt[-limit:]}" if tail else f"{txt[:limit]}..."
+
+
+def _summarize_agy_output(stdout: str, stderr: str) -> tuple[bool, str]:
+    raw_out = (stdout or "").strip()
+    err_snip = _compact_snippet(stderr, 200, tail=True)
+    if not raw_out:
+        return True, f"empty stdout, stderr={err_snip}" if err_snip else "empty stdout"
+    try:
+        env = json.loads(raw_out)
+    except json.JSONDecodeError:
+        out_snip = _compact_snippet(raw_out, 300, tail=True)
+        return True, f"non-json stdout={out_snip}" + (f", stderr={err_snip}" if err_snip else "")
+    if not isinstance(env, dict):
+        out_snip = _compact_snippet(raw_out, 300)
+        return True, f"unexpected json={out_snip}" + (f", stderr={err_snip}" if err_snip else "")
+    meta: list[str] = []
+    status = str(env.get("status") or "").strip().upper()
+    if status:
+        meta.append(f"status={status}")
+    if (turns := env.get("num_turns")) is not None and not isinstance(turns, bool):
+        meta.append(f"turns={turns}")
+    if isinstance(dur := env.get("duration_seconds"), (int, float)) and not isinstance(dur, bool):
+        meta.append(f"duration={dur:.1f}s")
+    if cid := str(env.get("conversation_id") or "").strip():
+        meta.append(f"cid={cid}")
+    if isinstance(denied := env.get("denied_actions"), list) and denied:
+        labels = [
+            f"{d.get('action')}:{d.get('display_name')}" if isinstance(d, dict) and d.get("display_name") else (str(d.get("action")) if isinstance(d, dict) else str(d))
+            for d in denied[:5]
+        ]
+        meta.append(f"denied=[{', '.join(labels)}]")
+    resp = _compact_snippet(env.get("response") or "", 700, both=True)
+    if status and status != "SUCCESS":
+        head = f"agy auto-fix {', '.join(meta)}" if meta else f"agy auto-fix status={status}"
+        detail = resp or (f"stderr={err_snip}" if err_snip else "(empty response)")
+        return False, f"{head}: {detail}"
+    parts = [*meta, f"response={resp}" if resp else "response=(empty)"]
+    if err_snip:
+        parts.append(f"stderr={err_snip}")
+    return True, ", ".join(parts)
 
 
 def run_agy_fix(agy_bin: str, prompt: str, *, work_dir: Path, model: str, effort: str, timeout_sec: int = DEFAULT_AUTOFIX_TIMEOUT_SEC, runner: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[bool, str]:
@@ -262,13 +316,17 @@ def run_agy_fix(agy_bin: str, prompt: str, *, work_dir: Path, model: str, effort
         tmp = Path(td)
         prompt_path = tmp / "autofix-prompt.md"
         prompt_path.write_text(prompt, encoding="utf-8", newline="\n")
+        settings_path = tmp / "agy-settings.json"
+        # Explicitly deny shell commands so headless `accept-edits` returns a tool error
+        # instead of auto-denying an interactive prompt and exiting rc=0 with empty output.
+        settings_path.write_text(json.dumps({"permissions": {"deny": ["command(*)"]}}), encoding="utf-8", newline="\n")
         tsec = max(60, int(timeout_sec))
         msg = (
             f"Read and apply the minimal auto-fix instructions in {prompt_path}. "
-            "Edit only files inside the workspace; do not run sandbox-blocked shell commands or git commit/push. "
+            "Use ONLY built-in file read/search/edit tools inside the workspace; NEVER call Bash/shell/command tools (even read-only commands) or git commit/push. "
             f"Finish within {max(60, tsec - 60)}s (at most ~20 targeted reads/edits) and summarize what you changed."
         )
-        cmd = _build_agy_cmd(agy_bin, mode="accept-edits", model=model, effort=effort, add_dir=tmp, timeout_sec=tsec, print_msg=msg)
+        cmd = _build_agy_cmd(agy_bin, mode="accept-edits", model=model, effort=effort, add_dir=tmp, settings_path=settings_path, timeout_sec=tsec, print_msg=msg)
         try:
             proc = runner(cmd, cwd=work_dir, input_text="", timeout=tsec + 30)
         except subprocess.TimeoutExpired:
@@ -277,14 +335,7 @@ def run_agy_fix(agy_bin: str, prompt: str, *, work_dir: Path, model: str, effort
             return False, f"failed to launch agy auto-fix: {exc}"
         if proc.returncode != 0:
             return False, f"agy auto-fix exited rc={proc.returncode}: {(proc.stderr or proc.stdout or '').strip()[-400:]}"
-        if raw_out := (proc.stdout or "").strip():
-            try:
-                env = json.loads(raw_out)
-                if isinstance(env, dict) and (st := str(env.get("status") or "").strip().upper()) and st != "SUCCESS":
-                    return False, f"agy auto-fix status={st}: {str(env.get('response') or '')[:240]}"
-            except json.JSONDecodeError:
-                pass
-        return True, ""
+        return _summarize_agy_output(proc.stdout or "", proc.stderr or "")
 
 
 def _esc(reason: str, blockers: list[str], **extra: Any) -> tuple[str, dict[str, Any]]:
@@ -403,13 +454,17 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
                 return _esc("autofix-error", [err])
 
         prompt = build_autofix_prompt(pr_number=pr_number, title=str(pr_meta.get("title") or "").strip(), head_sha=head_sha, round_num=next_round, max_rounds=max_rounds, trigger=trigger, changed_files=sorted(set(changed_paths)), protected_paths=protected_paths, failure_context=failure_context, reviewer_login=bot_login, coder_login=coder_login, verify_cmd_display=verify_disp)
-        ok_fix, fix_err = run_agy_fix(agy_bin, prompt, work_dir=fix_dir, model=model, effort=effort, timeout_sec=timeout_sec, runner=runner)
+        ok_fix, fix_detail = run_agy_fix(agy_bin, prompt, work_dir=fix_dir, model=model, effort=effort, timeout_sec=timeout_sec, runner=runner)
         if not ok_fix:
-            return _esc("autofix-failed", [f"auto-fix round {next_round}/{max_rounds} failed: {fix_err}"], round=next_round, max_rounds=max_rounds)
+            return _esc("autofix-failed", [f"auto-fix round {next_round}/{max_rounds} failed: {fix_detail}"], round=next_round, max_rounds=max_rounds)
 
         touched, diff_errs = inspect_fix_workspace(fix_dir, protected_paths, allow_protected_paths=allow_prot, runner=runner)
         if diff_errs:
-            return _esc("autofix-rejected", [f"auto-fix round {next_round}/{max_rounds} rejected: {e}" for e in diff_errs], round=next_round, max_rounds=max_rounds)
+            blockers = [f"auto-fix round {next_round}/{max_rounds} rejected: {e}" for e in diff_errs]
+            if fix_detail and any("no file changes" in e for e in diff_errs):
+                print(f"[autofix] round {next_round}/{max_rounds} produced no file changes ({fix_detail})", file=sys.stderr)
+                blockers.append(f"agy summary: {fix_detail}")
+            return _esc("autofix-rejected", blockers, round=next_round, max_rounds=max_rounds)
 
         if run_verify:
             prev_pyc = os.environ.get("PYTHONDONTWRITEBYTECODE")

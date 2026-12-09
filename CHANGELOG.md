@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [1.2.3] - 2026-12-09
+
+### Fixed
+- `scripts/_pr_autofix.py` 在 `agy` 以 `rc=0` 退出时保留结构化诊断摘要（`status`、`num_turns`、`duration_seconds`、`conversation_id`、`denied_actions`、`response` 首尾摘录 700 字符及 `stderr` 尾部 200 字符；兼容非 JSON 与空输出），当触发 `auto-fix produced no file changes` 时输出到 `stderr` 并附加到暂停 `blockers`，避免静默吞掉无改动原因。
+- `scripts/_pr_autofix.py` 的 `_build_agy_cmd()` 支持可选 `--settings`，`run_agy_fix()` 注入会话级临时配置显式拒绝 `command(*)`（严格保留 `--mode accept-edits --sandbox`，不放宽权限），并同步收紧 prompt 约束明确禁止调用任何终端命令（含只读命令），避免 headless 模式下触发交互权限软拒绝而以 `rc=0` 空回复中止；在 `tests/test_autopilot_kit.py` 补充对应离线回归单测。
+
 ## [1.2.2] - 2026-12-09
 
 ### Changed

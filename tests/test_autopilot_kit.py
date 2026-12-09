@@ -949,6 +949,98 @@ class AutopilotKitTests(unittest.TestCase):
         self.assertEqual(m_run.call_count, 3)
         self.assertEqual(sleeps, [2.0, 4.0])
 
+    def test_autofix_surfaces_agy_summary_on_no_file_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            wd = Path(td)
+            ok_payload = json.dumps({
+                "status": "SUCCESS",
+                "num_turns": 3,
+                "duration_seconds": 42.34,
+                "conversation_id": "cid-123",
+                "response": "\x1b[31mSkipped\x1b[0m:\nrequires human choice. " + ("x" * 750) + " TAIL_BLOCKER",
+            })
+            seen_settings: list[dict] = []
+
+            def _capture_ok(cmd, **_kw):
+                idx = cmd.index("--settings")
+                seen_settings.append(json.loads(Path(cmd[idx + 1]).read_text(encoding="utf-8")))
+                return subprocess.CompletedProcess(cmd, 0, ok_payload, "hook warn\n")
+
+            ok, diag = PR_AUTOFIX.run_agy_fix("agy", "fix", work_dir=wd, model="m", effort="medium", runner=_capture_ok)
+            self.assertTrue(ok)
+            self.assertEqual(seen_settings, [{"permissions": {"deny": ["command(*)"]}}])
+            for needle in ("status=SUCCESS", "turns=3", "duration=42.3s", "cid=cid-123", "Skipped: requires human choice.", " ... ", "TAIL_BLOCKER", "stderr=hook warn"):
+                self.assertIn(needle, diag)
+            self.assertNotIn("\x1b[", diag)
+
+            denied_payload = json.dumps({"status": "SUCCESS", "num_turns": 1, "denied_actions": [{"action": "command", "display_name": "Bash"}], "response": ""})
+            dn_ok, dn_diag = PR_AUTOFIX.run_agy_fix(
+                "agy", "fix", work_dir=wd, model="m", effort="medium",
+                runner=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, denied_payload, "auto-denied"),
+            )
+            self.assertTrue(dn_ok)
+            self.assertIn("denied=[command:Bash]", dn_diag)
+            self.assertIn("response=(empty)", dn_diag)
+
+            bad_ok, bad_msg = PR_AUTOFIX.run_agy_fix(
+                "agy", "fix", work_dir=wd, model="m", effort="medium",
+                runner=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, json.dumps({"status": "FAILED", "num_turns": 1, "response": "sandbox denied"}), ""),
+            )
+            self.assertFalse(bad_ok)
+            self.assertIn("status=FAILED", bad_msg)
+            self.assertIn("sandbox denied", bad_msg)
+
+            nj_ok, nj_diag = PR_AUTOFIX.run_agy_fix(
+                "agy", "fix", work_dir=wd, model="m", effort="medium",
+                runner=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "plain text line", "err line"),
+            )
+            self.assertTrue(nj_ok)
+            self.assertIn("non-json stdout=plain text line", nj_diag)
+            self.assertIn("stderr=err line", nj_diag)
+
+            em_ok, em_diag = PR_AUTOFIX.run_agy_fix(
+                "agy", "fix", work_dir=wd, model="m", effort="medium",
+                runner=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, "", "only stderr"),
+            )
+            self.assertTrue(em_ok)
+            self.assertEqual(em_diag, "empty stdout, stderr=only stderr")
+
+        # End-to-end attempt_bounded_autofix surfaces summary in blockers & stderr when workspace stays clean
+        policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        sha = "c" * 40
+        agy_json = json.dumps({"status": "SUCCESS", "num_turns": 2, "duration_seconds": 12.5, "conversation_id": "cid-noop", "response": "Could not apply safely without protected file edit."})
+
+        def _noop_runner(cmd, **_kw):
+            s = " ".join(cmd)
+            if "issues/21/comments" in s:
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if " rev-parse " in s:
+                return subprocess.CompletedProcess(cmd, 0, sha + "\n", "")
+            if cmd[0] == "agy":
+                return subprocess.CompletedProcess(cmd, 0, agy_json, "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            outcome, info = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo",
+                pr_number=21,
+                pr_meta={"baseRefName": "main", "headRefName": "fix/noop", "headRefOid": sha, "isCrossRepository": False, "labels": [], "changedFiles": 1, "title": "fix: noop"},
+                pr_files=[{"filename": "app/main.py", "additions": 1, "deletions": 0}],
+                head_sha=sha,
+                trigger="ci-failed",
+                failure_context="FAILED (failures=1)",
+                policy=policy,
+                repo_root=REPO_ROOT,
+                agy_bin="agy",
+                gh_bot_path=REPO_ROOT / "scripts/gh_bot.py",
+                runner=_noop_runner,
+            )
+        self.assertEqual((outcome, info["reason"]), ("escalate", "autofix-rejected"))
+        self.assertTrue(any("no file changes" in b for b in info["blockers"]))
+        self.assertTrue(any("cid=cid-noop" in b and "protected file edit" in b for b in info["blockers"]))
+        self.assertIn("cid=cid-noop", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

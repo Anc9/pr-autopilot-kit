@@ -4,7 +4,7 @@
 
 **面向多 Agent 协作的通用、Fail-Closed 无人值守 GitHub PR 闭环套件**
 
-当前版本：[VERSION](VERSION)（`1.2.2`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
+当前版本：[VERSION](VERSION)（`1.2.3`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
 
 [![CI](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
