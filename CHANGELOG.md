@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-09
+
+### Fixed
+- Windows 下在 `scripts/pr_auto_review.py` 的 `_default_run()` 中新增 `_win_spawn_kwargs()`，仅对 `agy` / `agy.exe` / `agy.cmd` / `agy.bat` 子进程（同时覆盖 AI 审阅与有界自动修复）启用 `creationflags=subprocess.CREATE_NO_WINDOW`（保留 `SW_HIDE`；非 Windows 平台保持零额外参数），避免仅靠 `SW_HIDE` 复用父进程控制台时弹出 `agy` 控制台窗口，同时保持 `git` / `python` / `gh` 等高频调用的 `SW_HIDE` 低冷启动开销；在 `tests/test_autopilot_kit.py` 补充对应离线回归单测。
+
 ## [1.3.0] - 2026-12-09
 
 ### Features

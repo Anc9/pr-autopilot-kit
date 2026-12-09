@@ -19,6 +19,8 @@ import re
 import shutil
 import subprocess
 _WIN_NO_WINDOW: dict[str, object] = {"startupinfo": subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)} if hasattr(subprocess, "STARTF_USESHOWWINDOW") else {}
+_WIN_CREATE_NO_WINDOW: dict[str, object] = {**_WIN_NO_WINDOW, "creationflags": subprocess.CREATE_NO_WINDOW} if hasattr(subprocess, "CREATE_NO_WINDOW") else _WIN_NO_WINDOW
+_AGY_BIN_NAMES: frozenset[str] = frozenset({"agy", "agy.exe", "agy.cmd", "agy.bat"})
 import sys
 import tarfile
 import tempfile
@@ -396,8 +398,18 @@ def _invoke_autofix_safe(**kwargs: Any) -> tuple[str, dict[str, Any]]:
         return "escalate", {"reason": "autofix-error", "blockers": [f"auto-fix OS error: {exc}"]}
 
 
+def _win_spawn_kwargs(cmd: Sequence[str]) -> dict[str, object]:
+    """Use `CREATE_NO_WINDOW` only for `agy` CLI invocations so fast git/gh/python calls keep `SW_HIDE`."""
+    if cmd and _WIN_CREATE_NO_WINDOW:
+        exe_name = str(cmd[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if exe_name in _AGY_BIN_NAMES:
+            return _WIN_CREATE_NO_WINDOW
+    return _WIN_NO_WINDOW
+
+
 def _default_run(cmd: Sequence[str], *, cwd: Path | None = None, input_text: str | None = None, timeout: int = 60) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(cmd), cwd=str(cwd) if cwd is not None else None, input=input_text, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, **_WIN_NO_WINDOW)
+    argv = list(cmd)
+    return subprocess.run(argv, cwd=str(cwd) if cwd is not None else None, input=input_text, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, **_win_spawn_kwargs(argv))
 
 
 def _find_cli(name: str, explicit_cands: Sequence[str], extra_paths: Sequence[Path], nt_names: Sequence[str]) -> str:

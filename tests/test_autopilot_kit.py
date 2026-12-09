@@ -1144,6 +1144,30 @@ class AutopilotKitTests(unittest.TestCase):
         self.assertEqual(st["stages"]["merge_gate"]["state"], "ok")
         self.assertEqual(st["stages"]["merge_gate"]["badge"], "已合入")
 
+    def test_default_run_uses_create_no_window_only_for_agy(self) -> None:
+        from unittest import mock
+
+        for agy_cmd in (["agy", "--help"], [r"C:\Tools\bin\agy.exe", "--print=hi"], ["AGY.CMD", "--help"]):
+            self.assertEqual(PR_REV._win_spawn_kwargs(agy_cmd), PR_REV._WIN_CREATE_NO_WINDOW, agy_cmd)
+        for other_cmd in (["git", "status"], [r"C:\Python\python.exe", "-V"], ["gh", "pr", "view"], ["agy.py"]):
+            self.assertEqual(PR_REV._win_spawn_kwargs(other_cmd), PR_REV._WIN_NO_WINDOW, other_cmd)
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            self.assertEqual(PR_REV._WIN_CREATE_NO_WINDOW.get("creationflags"), subprocess.CREATE_NO_WINDOW)
+            self.assertNotIn("creationflags", PR_REV._WIN_NO_WINDOW)
+
+        seen_kwargs: list[dict] = []
+
+        def _fake_subproc_run(argv, **kw):
+            seen_kwargs.append(kw)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(PR_REV.subprocess, "run", side_effect=_fake_subproc_run):
+            PR_REV._default_run([r"C:\Tools\bin\agy.exe", "--help"])
+            PR_REV._default_run(["git", "rev-parse", "HEAD"])
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            self.assertEqual(seen_kwargs[0].get("creationflags"), subprocess.CREATE_NO_WINDOW)
+            self.assertNotIn("creationflags", seen_kwargs[1])
+
 
 if __name__ == "__main__":
     unittest.main()
