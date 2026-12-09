@@ -1242,6 +1242,70 @@ class AutopilotKitTests(unittest.TestCase):
             STATUS_CARD.apply_autopilot_end(st_same, {"status": pass_status, "review_action": "submitted", "head_sha": sha1})
             self.assertEqual((st_same["stages"]["autofix"]["state"], st_same["stages"]["autofix"]["badge"]), ("wait", "未触发"), pass_status)
 
+    def test_pr_watch_check_protocol_and_dedup(self) -> None:
+        watch = load_mod("kit_pr_watch_check", "scripts/pr_watch_check.py")
+        sha1, sha2 = "a" * 40, "b" * 40
+
+        def _card_comment(st: dict) -> dict:
+            return {"author": {"login": "github-actions"}, "body": STATUS_CARD.render_card_markdown(st)}
+
+        base = {
+            "number": 77,
+            "title": "fix: demo",
+            "url": "https://github.com/Acme/demo/pull/77",
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefName": "fix/demo",
+            "headRefOid": sha1,
+            "labels": [],
+            "statusCheckRollup": [],
+            "comments": [],
+        }
+
+        for term_state, exp_action in (("MERGED", "done_merged"), ("CLOSED", "done_closed")):
+            res, _ = watch.evaluate_pr("Acme/demo", {**base, "state": term_state}, {})
+            self.assertEqual((res["action"], res["cancel_schedule"]), (exp_action, True))
+
+        fail_checks = [
+            {"__typename": "CheckRun", "name": "PR Gate (pr-gate)", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/Acme/demo/actions/runs/1/job/10", "completedAt": "2026-12-09T10:00:10Z"},
+            {"__typename": "CheckRun", "name": "Linux Tests", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/Acme/demo/actions/runs/1/job/11", "completedAt": "2026-12-09T10:00:05Z"},
+        ]
+        r1, mem = watch.evaluate_pr("Acme/demo", {**base, "statusCheckRollup": fail_checks}, {}, fetch_log_fn=lambda _r, u: f"TAIL:{u}")
+        self.assertEqual((r1["action"], r1["cancel_schedule"], r1["log_source"]), ("notify_pr_check_failed", False, "Linux Tests"))
+        self.assertIn("job/11", r1["log_tail"])
+        r2, mem = watch.evaluate_pr("Acme/demo", {**base, "statusCheckRollup": fail_checks}, mem, fetch_log_fn=lambda _r, _u: "DUP")
+        self.assertEqual((r2["action"], r2["cancel_schedule"]), ("noop", False))
+        r3, mem = watch.evaluate_pr("Acme/demo", {**base, "headRefOid": sha2, "statusCheckRollup": fail_checks}, mem, fetch_log_fn=lambda _r, _u: "NEW")
+        self.assertEqual((r3["action"], r3["cancel_schedule"], r3["log_tail"]), ("notify_pr_check_failed", False, "NEW"))
+
+        # Stale needs-human + pause comment from sha1 ignored while sha2 is running
+        st = STATUS_CARD.make_initial_state(77, head_sha=sha1)
+        STATUS_CARD.apply_autopilot_end(st, {"status": "needs-human", "reason": "autofix-exhausted", "round": 2, "head_sha": sha1, "blockers": ["still failing"]})
+        STATUS_CARD.apply_pr_check(st, head_sha=sha2, linux_result="success", win_result="success")
+        old_pause = {"author": {"login": "acme-reviewer[bot]"}, "body": f"{PR_REV.comment_marker(77, sha1, 'autofix-exhausted')}\n### PR Autopilot 已暂停"}
+        r_stale, _ = watch.evaluate_pr("Acme/demo", {**base, "headRefOid": sha2, "labels": [{"name": "needs-human"}], "comments": [old_pause, _card_comment(st)]}, {})
+        self.assertEqual((r_stale["action"], r_stale["cancel_schedule"]), ("noop", False))
+
+        # Active autofix-exhausted on current sha2 triggers terminal notify_needs_human
+        STATUS_CARD.apply_autopilot_end(st, {"status": "needs-human", "reason": "autofix-exhausted", "round": 2, "head_sha": sha2, "blockers": ["2 rounds exhausted"]}, run_id="777", run_url="https://github.com/Acme/demo/actions/runs/777")
+        cur_pause = {"author": {"login": "acme-reviewer[bot]"}, "body": f"{PR_REV.comment_marker(77, sha2, 'autofix-exhausted')}\n- https://github.com/Acme/demo/actions/runs/777"}
+        r_nh, _ = watch.evaluate_pr("Acme/demo", {**base, "headRefOid": sha2, "labels": [{"name": "needs-human"}], "comments": [cur_pause, _card_comment(st)]}, {})
+        self.assertEqual((r_nh["action"], r_nh["cancel_schedule"], r_nh["reason"], r_nh["autofix"]), ("notify_needs_human", True, "autofix-exhausted", "2/2"))
+
+        # Active ready-to-merge card/marker triggers terminal notify_ready
+        st_ready = STATUS_CARD.make_initial_state(77, head_sha=sha2)
+        STATUS_CARD.apply_autopilot_end(st_ready, {"status": "ready-to-merge", "reason": "protected-path-confirm", "review_action": "submitted", "head_sha": sha2, "blockers": ["protected path"]})
+        r_rd, _ = watch.evaluate_pr("Acme/demo", {**base, "headRefOid": sha2, "labels": [{"name": "ready-to-merge"}], "comments": [_card_comment(st_ready)]}, {})
+        self.assertEqual((r_rd["action"], r_rd["cancel_schedule"]), ("notify_ready", True))
+
+        # Bootstrap fetch failure comment filtered by timestamp against latest check
+        pending = [{"__typename": "CheckRun", "name": "Linux Tests", "status": "IN_PROGRESS", "conclusion": "", "startedAt": "2026-12-09T10:05:00Z"}]
+        stale_bf = {"author": {"login": "github-actions"}, "createdAt": "2026-12-09T10:01:00Z", "body": "### PR Autopilot 前置拉取失败"}
+        fresh_bf = {"author": {"login": "github-actions"}, "createdAt": "2026-12-09T10:06:00Z", "body": "### PR Autopilot 前置拉取失败\n- https://github.com/Acme/demo/actions/runs/888"}
+        self.assertEqual(watch.evaluate_pr("Acme/demo", {**base, "headRefOid": sha2, "statusCheckRollup": pending, "comments": [stale_bf]}, {})[0]["action"], "noop")
+        r_bf, _ = watch.evaluate_pr("Acme/demo", {**base, "headRefOid": sha2, "statusCheckRollup": pending, "comments": [fresh_bf]}, {})
+        self.assertEqual((r_bf["action"], r_bf["cancel_schedule"], r_bf["reason"]), ("notify_needs_human", True, "fetch-autopilot-kit-failed"))
+
 
 if __name__ == "__main__":
     unittest.main()
