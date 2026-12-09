@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-09
+
+### Fixed
+- `scripts/gh_bot.py` 的 `cmd_push()` 新增 `_extraheader_reset_args()`，推送时同步清除继承自 `.git/config` 或全局配置的 `http.extraheader` 与目标源站 `http.<origin>/.extraheader`（`http.<origin>.extraheader`），避免在共享 `actions/checkout` 配置的 worktree / 工作区内推送时被只读 `GITHUB_TOKEN` 请求头抢占 `core.askPass` 导致 `403 Write access to repository not granted`；在 `tests/test_autopilot_kit.py` 补充对应离线回归单测。
+
 ## [1.3.1] - 2026-12-09
 
 ### Fixed

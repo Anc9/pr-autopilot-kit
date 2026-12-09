@@ -35,6 +35,7 @@ import tempfile
 import time
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -413,6 +414,16 @@ def cmd_commit(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _extraheader_reset_args(remote_url: str) -> list[str]:
+    """Reset inherited git `http*.extraheader` entries (e.g. actions/checkout read-only token)."""
+    args = ["-c", "http.extraheader="]
+    parsed = urllib.parse.urlsplit(remote_url)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        args.extend(["-c", f"http.{origin}/.extraheader=", "-c", f"http.{origin}.extraheader="])
+    return args
+
+
 def cmd_push(
     cfg: dict[str, Any],
     args: argparse.Namespace,
@@ -451,6 +462,7 @@ def cmd_push(
             str(repo_dir),
             "-c",
             "credential.helper=",
+            *_extraheader_reset_args(remote_url),
             "-c",
             f"core.askPass={askpass}",
             "-c",

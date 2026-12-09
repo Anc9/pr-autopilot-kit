@@ -1168,6 +1168,47 @@ class AutopilotKitTests(unittest.TestCase):
             self.assertEqual(seen_kwargs[0].get("creationflags"), subprocess.CREATE_NO_WINDOW)
             self.assertNotIn("creationflags", seen_kwargs[1])
 
+    def test_gh_bot_push_clears_inherited_http_extraheader(self) -> None:
+        import argparse
+        from unittest import mock
+
+        self.assertEqual(
+            GH_BOT._extraheader_reset_args("https://github.com/Acme/demo.git"),
+            [
+                "-c", "http.extraheader=",
+                "-c", "http.https://github.com/.extraheader=",
+                "-c", "http.https://github.com.extraheader=",
+            ],
+        )
+        self.assertEqual(
+            GH_BOT._extraheader_reset_args("https://ghe.example.com:8443/Acme/demo.git"),
+            [
+                "-c", "http.extraheader=",
+                "-c", "http.https://ghe.example.com:8443/.extraheader=",
+                "-c", "http.https://ghe.example.com:8443.extraheader=",
+            ],
+        )
+        self.assertEqual(GH_BOT._extraheader_reset_args("C:/bare/origin.git"), ["-c", "http.extraheader="])
+
+        captured: list[list[str]] = []
+        cfg = {
+            "owner": "Acme",
+            "repo": "demo",
+            "bots": {"coder": {"login": "acme-coder[bot]", "allow_push": True, "app_id": "1", "installation_id": "2", "private_key_path": "unused.pem"}},
+        }
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(GH_BOT, "mint_installation_token", return_value={"token": "tok_test", "permissions": {"contents": "write"}}), \
+             mock.patch.object(GH_BOT.subprocess, "run", side_effect=lambda cmd, **_kw: captured.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", "")):
+            args = argparse.Namespace(role="coder", repo=td, branch="chore/bump", force_with_lease=False)
+            res = GH_BOT.cmd_push(cfg, args)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(captured), 1)
+        joined = " ".join(captured[0])
+        self.assertIn("-c http.extraheader=", joined)
+        self.assertIn("-c http.https://github.com/.extraheader=", joined)
+        self.assertIn("-c credential.helper=", joined)
+        self.assertIn("core.askPass=", joined)
+
 
 if __name__ == "__main__":
     unittest.main()
