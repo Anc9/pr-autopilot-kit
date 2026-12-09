@@ -732,16 +732,27 @@ def post_idempotent_comment(repo: str, pr_number: int, head_sha: str, status: st
     return ok
 
 
-def ensure_and_add_label(repo: str, pr_number: int, label: str, *, color: str = "B60205", description: str = "Auto-merge paused by PR Autopilot; requires human decision", runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> None:
+IN_PROGRESS_LABEL_COLOR = "0969DA"
+IN_PROGRESS_LABEL_DESC = "PR checks or Autopilot review/auto-fix in progress"
+
+
+def ensure_and_add_label(repo: str, pr_number: int, label: str, *, color: str = "B60205", description: str = "Auto-merge paused by PR Autopilot; requires human decision", runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> bool:
     if not label:
-        return
+        return False
     runner(["gh", "label", "create", label, "-R", repo, "--color", color, "--description", description, "--force"], timeout=20)
-    runner(["gh", "pr", "edit", str(pr_number), "-R", repo, "--add-label", label], timeout=20)
+    proc = runner(["gh", "pr", "edit", str(pr_number), "-R", repo, "--add-label", label], timeout=20)
+    return proc.returncode == 0
 
 
-def remove_label_if_present(repo: str, pr_number: int, existing_labels: Sequence[str], label: str, *, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> None:
-    if label and any(lbl.lower() == label.lower() for lbl in existing_labels):
-        runner(["gh", "pr", "edit", str(pr_number), "-R", repo, "--remove-label", label], timeout=20)
+def remove_label_if_present(repo: str, pr_number: int, existing_labels: Sequence[str], label: str, *, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> bool:
+    matches = [lbl for lbl in existing_labels if label and lbl.lower() == label.lower()]
+    if not matches:
+        return True
+    ok = True
+    for actual in matches:
+        if runner(["gh", "pr", "edit", str(pr_number), "-R", repo, "--remove-label", actual], timeout=20).returncode != 0:
+            ok = False
+    return ok
 
 
 def escalate_needs_human(repo: str, pr_number: int, head_sha: str, status: str, blockers: Sequence[str], *, label: str = "needs-human", label_color: str = "B60205", label_description: str = "Auto-merge paused by PR Autopilot; requires human decision", ready_to_merge: bool = False, run_url: str = "", mention_login: str | None = None, assign_owner: bool = True, bot_role: str = "reviewer", gh_bot_path: Path = DEFAULT_GH_BOT_PATH, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> None:
@@ -787,8 +798,7 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
     max_inline = int(rev_cfg.get("max_inline_diff_bytes") or DEFAULT_MAX_INLINE_DIFF_BYTES)
     blocking_cats = list(rev_cfg.get("blocking_categories") or [])
     am_cfg = ((policy.get("merge_gate") or {}).get("auto_merge")) or {}
-    esc_label = str(am_cfg.get("escalation_label") or "needs-human").strip() or "needs-human"
-    ready_label = str(am_cfg.get("ready_to_merge_label") or "ready-to-merge").strip() or "ready-to-merge"
+    esc_label, ready_label, in_progress_label = merge_gate.resolve_status_labels(policy)
     effective_dry_run = bool(dry_run_override) or bool(am_cfg.get("dry_run", False))
 
     expected_sha, wf_conclusion, wf_run_id, run_url = "", "SUCCESS", "", ""
@@ -808,11 +818,61 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
     pr_meta, err = fetch_pr_overview(repo, pr_number, runner=runner)
     if pr_meta is None:
         return 1, {"status": "error", "pr": pr_number, "reason": err}
+    tracked_labels = list(merge_gate._extract_label_names(pr_meta.get("labels")))
+    added_in_progress = False
+
+    def _labels_for(meta_obj: dict[str, Any] | None = None) -> list[str]:
+        if meta_obj is None:
+            return list(tracked_labels)
+        cur = list(merge_gate._extract_label_names(meta_obj.get("labels")))
+        if added_in_progress and in_progress_label and not any(lbl.lower() == in_progress_label.lower() for lbl in cur):
+            cur.append(in_progress_label)
+        return cur
+
+    def _drop_label(label: str, *, meta_obj: dict[str, Any] | None = None) -> bool:
+        nonlocal added_in_progress
+        if not label:
+            return True
+        ok = remove_label_if_present(repo, pr_number, _labels_for(meta_obj), label, runner=runner)
+        if ok:
+            low = label.lower()
+            tracked_labels[:] = [lbl for lbl in tracked_labels if lbl.lower() != low]
+            if in_progress_label and low == in_progress_label.lower():
+                added_in_progress = False
+        return ok
+
+    def _clear_other_labels(meta_obj: dict[str, Any] | None, targets: Sequence[str], added_label: str = "") -> None:
+        skip_low = added_label.lower()
+        for target_label in targets:
+            if target_label and target_label.lower() != skip_low:
+                _drop_label(target_label, meta_obj=meta_obj)
+
+    def _clear_in_progress_on_exit() -> None:
+        if not effective_dry_run and in_progress_label:
+            _drop_label(in_progress_label)
+
+    def _enter_in_progress(*, force: bool = False) -> None:
+        nonlocal added_in_progress
+        if effective_dry_run:
+            return
+        stale_targets = [lbl for lbl in (esc_label, ready_label) if lbl and lbl.lower() != in_progress_label.lower()]
+        present_stale = [lbl for lbl in stale_targets if any(cur.lower() == lbl.lower() for cur in tracked_labels)]
+        if not present_stale and not force:
+            return
+        all_cleared = all(_drop_label(lbl) for lbl in present_stale)
+        if all_cleared and in_progress_label and not any(cur.lower() == in_progress_label.lower() for cur in tracked_labels):
+            if ensure_and_add_label(repo, pr_number, in_progress_label, color=IN_PROGRESS_LABEL_COLOR, description=IN_PROGRESS_LABEL_DESC, runner=runner):
+                tracked_labels.append(in_progress_label)
+                added_in_progress = True
+
     if (state := str(pr_meta.get("state") or "").strip().upper()) != "OPEN":
+        _clear_in_progress_on_exit()
         return 0, {"status": "skipped", "pr": pr_number, "reason": f"PR state is {state}"}
     if (base_ref := str(pr_meta.get("baseRefName") or "").strip()) != default_branch:
+        _clear_in_progress_on_exit()
         return 0, {"status": "skipped", "pr": pr_number, "reason": f"baseRefName={base_ref!r} != {default_branch!r}"}
     if bool(pr_meta.get("isDraft")) and bool(rev_cfg.get("skip_draft", True)):
+        _clear_in_progress_on_exit()
         return 0, {"status": "skipped", "pr": pr_number, "reason": "PR is Draft"}
     head_sha = str(pr_meta.get("headRefOid") or "").strip()
     if not SHA_40_RE.match(head_sha):
@@ -820,26 +880,22 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
     if expected_sha and expected_sha != head_sha:
         return 0, {"status": "skipped", "pr": pr_number, "reason": f"superseded: workflow_run head={expected_sha[:12]}, current head={head_sha[:12]}"}
 
-    def _clear_other_label(meta_obj: dict[str, Any], target_label: str, added_label: str) -> None:
-        if target_label and target_label.lower() != added_label.lower():
-            remove_label_if_present(repo, pr_number, merge_gate._extract_label_names(meta_obj.get("labels")), target_label, runner=runner)
-
     def _pause(reason: str, blockers: Sequence[str], *, meta_obj: dict[str, Any] | None = None, **extra: Any) -> tuple[int, dict[str, Any]]:
         bl = list(blockers)
-        _clear_other_label(meta_obj or pr_meta, ready_label, esc_label)
+        _clear_other_labels(meta_obj, (ready_label, in_progress_label), esc_label)
         escalate_needs_human(repo, pr_number, head_sha, reason, bl, label=esc_label, run_url=run_url, bot_role=reviewer_role, runner=runner)
         return 0, {"status": "needs-human", "reason": reason, "pr": pr_number, "head_sha": head_sha, **extra, "blockers": bl}
 
     def _ready_to_merge(reasons: Sequence[str], *, meta_obj: dict[str, Any], guardrails: dict[str, Any], **extra: Any) -> tuple[int, dict[str, Any]]:
         bl = list(reasons)
         reason = "protected-path-confirm" if guardrails.get("protected_hits") and len(bl) == 1 else "manual-merge-required"
-        _clear_other_label(meta_obj, esc_label, ready_label)
+        _clear_other_labels(meta_obj, (esc_label, in_progress_label), ready_label)
         escalate_needs_human(repo, pr_number, head_sha, "ready-to-merge", bl, label=ready_label, label_color="0E8A16", label_description="All checks and AI review passed; ready for manual merge", ready_to_merge=True, run_url=run_url, bot_role=reviewer_role, runner=runner)
         return 0, {"status": "ready-to-merge", "reason": reason, "pr": pr_number, "head_sha": head_sha, **extra, "guardrails": guardrails, "blockers": bl}
 
     def _fail(err_status: str, blockers: Sequence[str], *, meta_obj: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         bl = list(blockers)
-        _clear_other_label(meta_obj or pr_meta, ready_label, esc_label)
+        _clear_other_labels(meta_obj, (ready_label, in_progress_label), esc_label)
         escalate_needs_human(repo, pr_number, head_sha, err_status, bl, label=esc_label, run_url=run_url, bot_role=reviewer_role, runner=runner)
         return 1, {"status": err_status, "pr": pr_number, "head_sha": head_sha, "blockers": bl}
 
@@ -847,6 +903,7 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
         return _pause("fork-pr", ["Cross-repository fork PR is blocked from automated review and auto-merge."])
     blk_labels = {str(lbl).strip().lower() for lbl in (am_cfg.get("block_labels") or []) if str(lbl).strip()}
     if hit_lbls := sorted({l for l in merge_gate._extract_label_names(pr_meta.get("labels")) if l.lower() in blk_labels}):
+        _clear_in_progress_on_exit()
         return 0, {"status": "skipped", "pr": pr_number, "head_sha": head_sha, "reason": f"blocked by label(s): {', '.join(hit_lbls)}"}
 
     af_cfg = rev_cfg.get("auto_fix") if isinstance(rev_cfg.get("auto_fix"), dict) else {}
@@ -862,9 +919,10 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
         return files_cache
 
     def _run_autofix(trigger: str, base_blocker: str, pf_list: list[dict[str, Any]], ctx: str, **extra: Any) -> tuple[int, dict[str, Any]]:
+        _enter_in_progress()
         outcome, info = _invoke_autofix_safe(repo=repo, pr_number=pr_number, pr_meta=pr_meta, pr_files=pf_list, head_sha=head_sha, trigger=trigger, failure_context=ctx or base_blocker, policy=policy, repo_root=repo_root, agy_bin=find_agy_executable(codex_bin_override if engine == "agy" else ""), gh_bot_path=DEFAULT_GH_BOT_PATH, dry_run=effective_dry_run, run_url=run_url, runner=runner)
         if outcome == "pushed":
-            remove_label_if_present(repo, pr_number, merge_gate._extract_label_names(pr_meta.get("labels")), esc_label, runner=runner)
+            _enter_in_progress(force=True)
             return 0, {"status": "autofix-pushed", "pr": pr_number, "head_sha": head_sha, **extra, **info}
         if outcome == "superseded":
             return 0, {"status": "skipped", "pr": pr_number, "reason": info.get("reason", "superseded")}
@@ -873,6 +931,7 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
         return _pause(str(info.get("reason") or ("ci-failed" if trigger == "ci-failed" else "changes-requested")), [base_blocker, *(info.get("blockers") or [])], **extra)
 
     if wf_conclusion in CANCELLED_CONCLUSIONS:
+        _clear_in_progress_on_exit()
         return 0, {"status": "skipped", "pr": pr_number, "reason": f"PR Check conclusion={wf_conclusion}"}
     if wf_conclusion != "SUCCESS":
         base_blk = f"PR Check did not succeed (conclusion={wf_conclusion or 'UNKNOWN'}); AI review skipped."
@@ -908,6 +967,7 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
         rev_bin = find_agy_executable(codex_bin_override) if engine == "agy" else find_codex_executable(codex_bin_override)
         if not rev_bin:
             return _fail("reviewer-error", [f"`{engine}` executable not found on self-hosted runner."])
+        _enter_in_progress()
         with tempfile.TemporaryDirectory(prefix="pr-autopilot-snap-", dir=_pr_autofix._resolve_temp_dir()) as snap_td:
             snap_dir = Path(snap_td) / "src"
             ok_arch, arch_err = extract_git_archive_safe(repo_root, head_sha, snap_dir, pr_number=pr_number)
@@ -970,9 +1030,7 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
         post_idempotent_comment(repo, pr_number, head_sha, "dry-run-ready", body, bot_role=reviewer_role, runner=runner)
         return 0, {"status": "dry-run-ready", "pr": pr_number, "head_sha": head_sha, "review_action": review_action, "merged": False, "would_merge": True}
 
-    existing_guard_labels = merge_gate._extract_label_names(guard_meta.get("labels"))
-    remove_label_if_present(repo, pr_number, existing_guard_labels, esc_label, runner=runner)
-    remove_label_if_present(repo, pr_number, existing_guard_labels, ready_label, runner=runner)
+    _clear_other_labels(guard_meta, (esc_label, ready_label, in_progress_label))
     if fast_track:
         ft_label = _FAST_TRACK_LABELS.get(ft_action, "快道")
         ft_body = f"{comment_marker(pr_number, head_sha, ft_action)}\n### PR Autopilot {ft_label}：`{ft_action}` (`{head_sha[:12]}`)\n\n已确认命中{ft_label}（{ft_reason}），按策略跳过 AI 审阅；`PR Check` 全部通过（`{gate_v['checks_passed']}/{gate_v['checks_total']}`），即将执行 Squash 自动合入（`--match-head-commit`）。\n"
@@ -1042,7 +1100,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         fail_pr, fail_sha, fail_url = args.pr or ev_pr, (str(ev_wf.get("head_sha") or "").strip() if isinstance(ev_wf, dict) else ""), (str(ev_wf.get("html_url") or "").strip() if isinstance(ev_wf, dict) else "")
         if repo and fail_pr:
             try:
-                escalate_needs_human(repo, int(fail_pr), fail_sha, "error", [err_msg], label=str((((policy.get("merge_gate") or {}).get("auto_merge") or {}).get("escalation_label")) or "needs-human").strip(), run_url=fail_url, bot_role=str(((policy.get("review") or {}).get("reviewer_role")) or "reviewer").strip())
+                esc_lbl, _, ip_lbl = merge_gate.resolve_status_labels(policy)
+                if ip_lbl and ip_lbl.lower() != esc_lbl.lower():
+                    _default_run(["gh", "pr", "edit", str(int(fail_pr)), "-R", repo, "--remove-label", ip_lbl], timeout=20)
+                escalate_needs_human(repo, int(fail_pr), fail_sha, "error", [err_msg], label=esc_lbl, run_url=fail_url, bot_role=str(((policy.get("review") or {}).get("reviewer_role")) or "reviewer").strip())
             except Exception:  # noqa: BLE001
                 pass
         rc, result = 1, {"status": "error", "pr": fail_pr, "head_sha": fail_sha, "reason": err_msg, "blockers": [err_msg]}

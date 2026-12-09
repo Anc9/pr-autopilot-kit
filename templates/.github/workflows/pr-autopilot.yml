@@ -52,11 +52,15 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_PR: ${{ github.event.inputs.pr }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
           if (-not (Test-Path -LiteralPath "scripts/ci/pr_status_card.py" -PathType Leaf)) { exit 0 }
           $cardArgs = @("-X", "utf8", "-B", "scripts/ci/pr_status_card.py", "update", "--stage", "autopilot-start", "--policy", ".autopilot/policy.json", "--non-blocking")
           if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_PR -and $env:INPUT_PR.Trim() -match '^[1-9][0-9]*$') {
             $cardArgs += @("--pr", $env:INPUT_PR.Trim())
+          }
+          if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_DRY_RUN -and $env:INPUT_DRY_RUN.ToLowerInvariant() -eq "true") {
+            $cardArgs += "--no-label-sync"
           }
           & python @cardArgs
 

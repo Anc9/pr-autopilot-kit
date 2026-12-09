@@ -459,6 +459,36 @@ def _is_non_negative_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
+DEFAULT_ESCALATION_LABEL = "needs-human"
+DEFAULT_READY_TO_MERGE_LABEL = "ready-to-merge"
+DEFAULT_IN_PROGRESS_LABEL = "autopilot-running"
+
+
+def resolve_status_labels(policy: dict[str, Any] | None) -> tuple[str, str, str]:
+    """Return `(escalation_label, ready_to_merge_label, in_progress_label)` from policy.
+
+    Omitting `in_progress_label` defaults to `autopilot-running`; setting it explicitly to `""` or
+    `null` disables adding a running label while stale terminal labels are still cleared. Any
+    collision with `escalation_label`, `ready_to_merge_label`, or `block_labels` disables it.
+    """
+    gate_cfg = policy.get("merge_gate") if isinstance(policy, dict) else None
+    am_cfg = gate_cfg.get("auto_merge") if isinstance(gate_cfg, dict) else None
+    if not isinstance(am_cfg, dict):
+        return DEFAULT_ESCALATION_LABEL, DEFAULT_READY_TO_MERGE_LABEL, DEFAULT_IN_PROGRESS_LABEL
+    esc = str(am_cfg.get("escalation_label") or DEFAULT_ESCALATION_LABEL).strip() or DEFAULT_ESCALATION_LABEL
+    ready = str(am_cfg.get("ready_to_merge_label") or DEFAULT_READY_TO_MERGE_LABEL).strip() or DEFAULT_READY_TO_MERGE_LABEL
+    raw_blk = am_cfg.get("block_labels")
+    blk_set = {str(lbl).strip().lower() for lbl in raw_blk if str(lbl).strip()} if isinstance(raw_blk, list) else set()
+    if "in_progress_label" in am_cfg:
+        raw_ip = am_cfg.get("in_progress_label")
+        in_prog = raw_ip.strip() if isinstance(raw_ip, str) else ""
+    else:
+        in_prog = DEFAULT_IN_PROGRESS_LABEL
+    if in_prog and in_prog.lower() in {esc.lower(), ready.lower(), *blk_set}:
+        in_prog = ""
+    return esc, ready, in_prog
+
+
 def evaluate_auto_merge_guardrails(
     pr_meta: dict[str, Any],
     pr_files: Sequence[dict[str, Any]] | None,
@@ -477,8 +507,9 @@ def evaluate_auto_merge_guardrails(
             "ok": False,
             "manual_merge_only": False,
             "dry_run": False,
-            "escalation_label": "needs-human",
-            "ready_to_merge_label": "ready-to-merge",
+            "escalation_label": DEFAULT_ESCALATION_LABEL,
+            "ready_to_merge_label": DEFAULT_READY_TO_MERGE_LABEL,
+            "in_progress_label": DEFAULT_IN_PROGRESS_LABEL,
             "changed_files_count": 0,
             "prod_changed_lines": 0,
             "protected_hits": [],
@@ -488,8 +519,7 @@ def evaluate_auto_merge_guardrails(
 
     enabled = am_cfg.get("enabled")
     dry_run = bool(am_cfg.get("dry_run", False))
-    escalation_label = str(am_cfg.get("escalation_label") or "needs-human").strip() or "needs-human"
-    ready_to_merge_label = str(am_cfg.get("ready_to_merge_label") or "ready-to-merge").strip() or "ready-to-merge"
+    escalation_label, ready_to_merge_label, in_progress_label = resolve_status_labels(policy)
     if enabled is not True:
         manual_confirm_reasons.append("auto_merge is disabled in policy")
 
@@ -599,6 +629,7 @@ def evaluate_auto_merge_guardrails(
         "dry_run": dry_run,
         "escalation_label": escalation_label,
         "ready_to_merge_label": ready_to_merge_label,
+        "in_progress_label": in_progress_label,
         "changed_files_count": files_count,
         "prod_changed_lines": prod_lines,
         "protected_hits": sorted(set(protected_hits)),

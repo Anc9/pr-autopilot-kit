@@ -14,6 +14,33 @@ permissions:
   pull-requests: write
 
 jobs:
+  sync-label:
+    name: Mark Autopilot Running Label
+    if: ${{ github.event_name == 'pull_request' && (github.event.action == 'synchronize' || github.event.action == 'reopened') && github.event.pull_request.head.repo.full_name == github.repository }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted main for label sync
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Switch stale PR status label to in-progress
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f scripts/ci/pr_status_card.py ]; then
+            exit 0
+          fi
+          python3 -X utf8 -B scripts/ci/pr_status_card.py update \
+            --stage pr-check-start \
+            --policy .autopilot/policy.json \
+            --non-blocking
+
   verify:
     name: Project Verification & Unit Tests
     runs-on: ubuntu-latest

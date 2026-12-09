@@ -4,7 +4,7 @@
 
 **面向多 Agent 协作的通用、Fail-Closed 无人值守 GitHub PR 闭环套件**
 
-当前版本：[VERSION](VERSION)（`1.5.0`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
+当前版本：[VERSION](VERSION)（`1.6.0`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
 
 [![CI](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -54,7 +54,7 @@ flowchart LR
 ## 安全不变量（Fail-Closed）
 
 1. **凭据零入仓**：GitHub App `config.json` 与 `.pem` 私钥必须位于仓库根目录之外，令牌仅存活于单次调用内存，绝不写入 `.git/config` 或日志。
-2. **受保护元路径禁自动修复/合入**：修改 `.github/workflows/`、策略文件或拉取/门禁脚本的 PR（含重命名双端点与大小写无关匹配），CI 或审阅未通过时会打红色 `needs-human`；若 CI、AI 审阅与合入门禁已全部通过、仅需人工点击合入，则打绿色 `ready-to-merge` 并 `@owner` 等待确认合入。
+2. **受保护元路径禁自动修复/合入**：修改 `.github/workflows/`、策略文件或拉取/门禁脚本的 PR（含重命名双端点与大小写无关匹配），CI 或审阅未通过时会打红色 `needs-human`；若 CI、AI 审阅与合入门禁已全部通过、仅需人工点击合入，则打绿色 `ready-to-merge` 并 `@owner` 等待确认合入；新提交推送或重新进入流水线时，遗留的 `needs-human` / `ready-to-merge` 会自动切换为蓝色 `autopilot-running`（`merge_gate.auto_merge.in_progress_label`，到达终态或跳过时清除，显式置空 `""` 则仅清除旧标签）。
 3. **仅 `P0` 阻塞与有界循环**：默认仅必现崩溃、核心逻辑/协议错误、数据丢失、安全红线或 CI 失败（`P0`）阻塞合入；`P1`/`P2` 记入 `advisory_notes`；自动修复受持久化 HTML marker 硬上限约束，默认最多 2 轮。
 4. **精确提交绑定防竞态**：审阅 `APPROVE`/`REQUEST_CHANGES` 强绑定 `--commit-id <HEAD_SHA>`，合入强绑定 `gh pr merge --squash --delete-branch --match-head-commit <HEAD_SHA>`，新推送立即令旧批准失效。
 5. **纯发版直推最小白名单**：自动发版严格校验仅变更 `{VERSION, CHANGELOG.md, README.md 头部单行}` 且为纯 LF，禁止 `--force`；单独改 `README.md` 不会命中纯发版 PR 快道。
@@ -115,6 +115,7 @@ python -X utf8 -B "$KIT_DIR/scripts/ci/auto_release_changelog.py" \
 | `review.max_auto_fix_rounds` | `2` | 同一 PR `ci-failed` + `p0-review` 合计最大自动修复轮数 |
 | `review.block_on_severities` | `["P0"]` | 阻塞合入的严重级别列表（建议保持仅 `P0`） |
 | `merge_gate.auto_merge.dry_run` | `true` | **首次接入建议保持 `true`**，验证首条测试 PR 后再改为 `false` |
+| `merge_gate.auto_merge.in_progress_label` | `"autopilot-running"` | 新提交推送或重跑时用于替换遗留 `needs-human` / `ready-to-merge` 的蓝色进行中标签（`#0969DA`）；到达终态、跳过或合入时自动清除，显式设为 `""` / `null` 则仅清除旧标签而不新增 |
 | `merge_gate.auto_merge.fast_track_doc_pr` | `false` | 显式开启后，仅修改非受保护、非 Agent 指令/提示词说明文档（如 `docs/**`、`README.md`）的 PR 可在 CI 全绿后走 `doc-fast-track` 跳过 AI 审阅 |
 | `merge_gate.auto_merge.fast_track_version_sync` | `{"enabled": false, "required_files": [], "allowed_companion_files": ["README.md"]}` | 显式开启后，仅更新声明的纯数据版本钉选文件（如 `.autopilot/kit-version.json`、`KIT_VERSION`，拒绝脚本/workflow/受保护路径与删除重命名）及可选纯文档伴随文件时，走 `version-sync-fast-track` 跳过 AI 审阅 |
 | `merge_gate.auto_merge.protected_paths` | `[".github/workflows/", ...]` | 触及后禁止自动修复与自动合入的受保护路径前缀 |

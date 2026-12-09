@@ -37,7 +37,7 @@ python -X utf8 -B scripts/pr_auto_review.py autopilot --policy .autopilot/policy
 
 ## 4. 关键防踩坑约定
 
-1. **受保护元路径绝不自动合入**：修改 `.github/workflows/`、`.autopilot/policy.json`、`scripts/gh_bot.py`、`scripts/merge_gate.py`、`scripts/pr_auto_review.py`、`scripts/_pr_autofix.py` 的 PR 当 CI、AI 审阅与合入门禁已全绿时，会打绿色 `ready-to-merge` 标签并在状态卡显示「待点合入」且 `@owner` 等待直接点击合入（若存在 CI 失败、P0 打回、冲突或其他异常，仍保持红色 `needs-human`）。
+1. **受保护元路径绝不自动合入**：修改 `.github/workflows/`、`.autopilot/policy.json`、`scripts/gh_bot.py`、`scripts/merge_gate.py`、`scripts/pr_auto_review.py`、`scripts/_pr_autofix.py` 的 PR 当 CI、AI 审阅与合入门禁已全绿时，会打绿色 `ready-to-merge` 标签并在状态卡显示「待点合入」且 `@owner` 等待直接点击合入（若存在 CI 失败、P0 打回、冲突或其他异常，仍保持红色 `needs-human`）。重新推送新提交或触发重跑时，遗留的 `needs-human` / `ready-to-merge` 会切换为蓝色 `autopilot-running`（`merge_gate.auto_merge.in_progress_label`，显式置空可改为仅清除），保留 `hold` / `do-not-merge` / `wip` 等急停标签，到达终态、跳过或合入时再清除/替换。
 2. **同盘临时目录避免跨盘克隆超时**：自托管 Windows Runner 下 `_pr_autofix.py` 与 `pr_auto_review.py` 自动优先使用 `RUNNER_TEMP`（与工作区同盘，走 NTFS 硬链接），并对所有 git/校验子进程捕获 `TimeoutExpired`/`OSError`，确保失败必发 `needs-human` 通知。
 3. **纯 LF 与 UTF-8 无 BOM**：所有 `.py`、`.md`、`.json`、`.yml` 文件统一保持 UTF-8 无 BOM 与纯 LF（`\n`）换行。
 4. **多 PR 与仓外回归基线提示**：若目标仓库 CI 依赖仓外共享回归目录，建议将脱敏后的预期计数随 Git 分支版本化，避免多 PR 并发时互相漂移；当 CI 仅在仓外 `golden_drift_compare` 失败时，`_pr_autofix.py` 会直接升级 `external-golden-drift` 交人工核对，防止自动修复误回滚。

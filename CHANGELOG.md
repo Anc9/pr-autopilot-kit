@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-09
+
+### Features
+- 新增可配置的进行中状态标签 **`in_progress_label`（默认蓝色 `autopilot-running`，`#0969DA`）**，在重新推送或重跑流水线期间及时替换遗留的 `needs-human` / `ready-to-merge` 标签，并在终态、跳过或合入后自动清除：
+  - `scripts/merge_gate.py` 新增 `resolve_status_labels()` 并在 `evaluate_auto_merge_guardrails()` 中返回 `in_progress_label`；省略该键时默认 `autopilot-running`，显式设为 `""` / `null` 或与 `escalation_label` / `ready_to_merge_label` / `block_labels` 冲突时仅清除旧标签而不追加新标签。
+  - `scripts/ci/pr_status_card.py` 新增 `--stage pr-check-start`（同仓活跃 PR 立即替换过期终态标签，删除失败时不追加防双标并存）与 `--no-label-sync`（同时对 `merge_gate.auto_merge.dry_run=true` 静默跳过写标签）；在 `pr-check`、`autopilot-start` 同步切换标签，在 `autopilot-end` 无 JSON 回执崩溃与 `release-sync`（覆盖运行中人工直接合入）兜底移除残留 `autopilot-running`，并保留 `hold` / `do-not-merge` / `wip` 等急停标签与过期 `head_sha` 防误覆盖守卫。
+  - `scripts/pr_auto_review.py` 在进入只读 AI 审阅或 `_run_autofix()` 前（非 `dry-run`）兜底切换 `autopilot-running` 并在内存中追踪当前标签状态与 `added_in_progress` 标记；`autofix-pushed` 后统一挂上 `autopilot-running`；到达 `merged` / `ready-to-merge` / `needs-human`（含 `main()` 未捕获异常兜底）及 `non-OPEN` / 非目标基线 / Draft / `block_labels` / 未被取代的 `CANCELLED` 跳过分支时自动清除，`superseded` 时保留交由新运行接管。
+  - `templates/.github/workflows/pr-check.yml` 新增与 `verify` 并行的受信任 `main` 基线 `sync-label` job（仅针对同仓 `synchronize` / `reopened` 事件调用 `--stage pr-check-start`）；`templates/.github/workflows/pr-autopilot.yml` 在 `workflow_dispatch` 开启 `dry_run=true` 时透传 `--no-label-sync`。
+  - `.autopilot/policy.json`、`config/policy.example.json`、`README.md` 与 `docs/gh-bot-workflow.md` 同步补充 `in_progress_label` 配置与说明；`tests/test_autopilot_kit.py` 新增 `test_in_progress_label_lifecycle_and_templates` 全链路回归单测。
+
 ## [1.5.0] - 2026-12-09
 
 ### Features

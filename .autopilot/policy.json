@@ -93,6 +93,7 @@
       ],
       "escalation_label": "needs-human",
       "ready_to_merge_label": "ready-to-merge",
+      "in_progress_label": "autopilot-running",
       "protected_paths": [
         ".github/workflows/",
         ".autopilot/policy.json",

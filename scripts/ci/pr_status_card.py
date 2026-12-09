@@ -18,6 +18,7 @@ import re
 import sys
 from typing import Any, Callable, Sequence
 import urllib.error
+import urllib.parse
 import urllib.request
 
 SHANGHAI_TZ = timezone(timedelta(hours=8))
@@ -50,6 +51,12 @@ MAX_HISTORY = 12
 MAX_BLOCKERS = 2
 DEFAULT_MAX_ROUNDS = 2
 DEFAULT_MODEL = "gemini-4-carbon-medium"
+DEFAULT_ESCALATION_LABEL = "needs-human"
+DEFAULT_READY_LABEL = "ready-to-merge"
+DEFAULT_IN_PROGRESS_LABEL = "autopilot-running"
+DEFAULT_BLOCK_LABELS: tuple[str, ...] = ("hold", "do-not-merge", "wip")
+IN_PROGRESS_LABEL_COLOR = "0969DA"
+IN_PROGRESS_LABEL_DESC = "PR checks or Autopilot review/auto-fix in progress"
 SCHEMA_VERSION = "pr-loop-card/1"
 
 ApiRequester = Callable[[str, str, str, dict[str, Any] | None], tuple[int, Any, str]]
@@ -318,13 +325,18 @@ def _settle_autofix_on_pass(state: dict[str, Any], rmeta: str, ts: str, converge
         _reset_stale_autofix(state, state.get("head_sha") or "", ts, force=True)
 
 
-def apply_pr_check(state: dict[str, Any], *, head_sha: str, linux_result: str, win_result: str, duration_sec: int | None = None, job_notes: str = "", run_id: str = "", run_url: str = "", now_iso: str = "") -> bool:
-    ts, sha = now_iso or _iso_utc(), _clean_sha(head_sha)
+def _classify_pr_check(linux_result: str, win_result: str) -> tuple[bool, bool, str, bool, str]:
     lres = (linux_result or "unknown").strip().lower()
     has_win = bool((win_result or "").strip())
     wres = win_result.strip().lower() if has_win else ""
     gate_ok = lres == "success" and (not has_win or wres == "success")
     cancelled = not gate_ok and ({lres, wres} if has_win else {lres}).issubset({"cancelled", "skipped", "success"})
+    return gate_ok, cancelled, lres, has_win, wres
+
+
+def apply_pr_check(state: dict[str, Any], *, head_sha: str, linux_result: str, win_result: str, duration_sec: int | None = None, job_notes: str = "", run_id: str = "", run_url: str = "", now_iso: str = "") -> bool:
+    ts, sha = now_iso or _iso_utc(), _clean_sha(head_sha)
+    gate_ok, cancelled, lres, has_win, wres = _classify_pr_check(linux_result, win_result)
     prev = state.get("head_sha") or ""
     if sha and not state.get("merged"):
         state["head_sha"] = sha
@@ -705,6 +717,94 @@ def _fetch_pr(repo: str, pr: int, token: str, req: ApiRequester) -> dict[str, An
     return data if code == 200 and isinstance(data, dict) else None
 
 
+def _resolve_status_labels(pol: dict[str, Any]) -> tuple[str, str, str, tuple[str, ...]]:
+    mg = pol.get("merge_gate") if isinstance(pol.get("merge_gate"), dict) else {}
+    am = mg.get("auto_merge") if isinstance(mg.get("auto_merge"), dict) else {}
+    esc = str(am.get("escalation_label") or DEFAULT_ESCALATION_LABEL).strip() or DEFAULT_ESCALATION_LABEL
+    ready = str(am.get("ready_to_merge_label") or DEFAULT_READY_LABEL).strip() or DEFAULT_READY_LABEL
+    raw_blk = am.get("block_labels")
+    blks = tuple(str(x).strip() for x in raw_blk if str(x).strip()) if isinstance(raw_blk, list) else DEFAULT_BLOCK_LABELS
+    if "in_progress_label" in am:
+        raw_ip = am.get("in_progress_label")
+        in_prog = raw_ip.strip() if isinstance(raw_ip, str) else ""
+    else:
+        in_prog = DEFAULT_IN_PROGRESS_LABEL
+    if in_prog and in_prog.lower() in {esc.lower(), ready.lower(), *(b.lower() for b in blks)}:
+        in_prog = ""
+    return esc, ready, in_prog, blks
+
+
+def _pr_label_names(meta: Any) -> list[str]:
+    raw = meta.get("labels") if isinstance(meta, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [nm for it in raw if isinstance(it, dict) and (nm := str(it.get("name") or "").strip())]
+
+
+def _remove_pr_label(repo: str, pr: int, existing: Sequence[str], target: str, token: str, req: ApiRequester) -> tuple[bool, bool, str]:
+    matches = [lbl for lbl in existing if target and lbl.lower() == target.lower()]
+    if not matches:
+        return False, True, ""
+    removed = False
+    for actual in matches:
+        enc = urllib.parse.quote(actual, safe="")
+        code, _, err = req("DELETE", f"{GITHUB_API_ROOT}/repos/{repo}/issues/{int(pr)}/labels/{enc}", token, None)
+        if code in (200, 204):
+            removed = True
+        elif code != 404:
+            return removed, False, f"remove label {actual!r} failed for PR #{pr}: {err or code}"
+    return removed, True, ""
+
+
+def _ensure_and_add_pr_label(repo: str, pr: int, existing: Sequence[str], label: str, token: str, req: ApiRequester) -> tuple[bool, str]:
+    if not label or any(lbl.lower() == label.lower() for lbl in existing):
+        return False, ""
+    req("POST", f"{GITHUB_API_ROOT}/repos/{repo}/labels", token, {"name": label, "color": IN_PROGRESS_LABEL_COLOR, "description": IN_PROGRESS_LABEL_DESC})
+    code, _, err = req("POST", f"{GITHUB_API_ROOT}/repos/{repo}/issues/{int(pr)}/labels", token, {"labels": [label]})
+    return (True, "") if code in (200, 201) else (False, f"add label {label!r} failed for PR #{pr}: {err or code}")
+
+
+def _sync_running_labels(repo: str, pr: int, meta: Any, *, stale_targets: Sequence[str], in_progress_label: str, block_labels: Sequence[str], token: str, req: ApiRequester) -> tuple[bool, list[str]]:
+    if not (token and pr > 0 and isinstance(meta, dict)):
+        return False, []
+    existing = _pr_label_names(meta)
+    blk_set = {str(b).strip().lower() for b in block_labels if str(b).strip()}
+    ip = str(in_progress_label or "").strip()
+    if any(lbl.lower() in blk_set for lbl in existing):
+        rem, _, warn = _remove_pr_label(repo, pr, existing, ip, token, req)
+        return rem, ([warn] if warn else [])
+    targets = [t for t in dict.fromkeys(str(x).strip() for x in stale_targets if str(x).strip()) if any(lbl.lower() == t.lower() for lbl in existing)]
+    if not targets:
+        return False, []
+    safe_ip = "" if (not ip or ip.lower() in {*(str(x).strip().lower() for x in stale_targets if str(x).strip()), *blk_set}) else ip
+    changed, all_ok, warns = False, True, []
+    for target in targets:
+        rem, ok, warn = _remove_pr_label(repo, pr, existing, target, token, req)
+        changed = changed or rem
+        if not ok:
+            all_ok = False
+        if warn:
+            warns.append(warn)
+    if all_ok and safe_ip:
+        added, warn = _ensure_and_add_pr_label(repo, pr, existing, safe_ip, token, req)
+        changed = changed or added
+        if warn:
+            warns.append(warn)
+    return changed, warns
+
+
+def _is_active_target_pr(meta: Any, repo: str, default_branch: str, expected_sha: str) -> bool:
+    if not isinstance(meta, dict) or not _same_repo(meta, repo):
+        return False
+    if str(meta.get("state") or "").lower() != "open" or meta.get("draft"):
+        return False
+    base_ref = str(((meta.get("base") or {}).get("ref")) or "").strip()
+    if base_ref and base_ref != default_branch:
+        return False
+    live = _clean_sha((meta.get("head") or {}).get("sha"))
+    return not (expected_sha and live and expected_sha != live)
+
+
 def _upsert_card(repo: str, pr: int, token: str, max_r: int, model: str, init_sha: str, mutator: Callable[[dict[str, Any]], bool], can_write: bool, req: ApiRequester, ts: str) -> tuple[dict[str, Any], bool, str]:
     cid: int | None = None
     state: dict[str, Any] | None = None
@@ -766,7 +866,7 @@ def _wr_pr(ev: dict[str, Any] | None, default_branch: str) -> tuple[int | None, 
     return None, sha, conc
 
 
-def execute_update(*, stage: str, repo: str, default_branch: str, max_rounds: int, review_model: str, token: str, pr_number: int | None = None, prs_raw: str = "", head_sha: str = "", head_branch: str = "", linux_result: str = "", win_result: str = "", has_local_sync: bool = True, exit_code: int = 0, run_id: str = "", run_url: str = "", event_data: dict[str, Any] | None = None, result_data: dict[str, Any] | None = None, remote_cleanup_data: dict[str, Any] | None = None, write_summary: bool = True, summary_path: str | None = None, requester: ApiRequester = default_api_request, now_iso: str = "") -> tuple[int, dict[str, Any]]:
+def execute_update(*, stage: str, repo: str, default_branch: str, max_rounds: int, review_model: str, token: str, escalation_label: str = DEFAULT_ESCALATION_LABEL, ready_to_merge_label: str = DEFAULT_READY_LABEL, in_progress_label: str = DEFAULT_IN_PROGRESS_LABEL, block_labels: Sequence[str] = DEFAULT_BLOCK_LABELS, sync_labels: bool = True, pr_number: int | None = None, prs_raw: str = "", head_sha: str = "", head_branch: str = "", linux_result: str = "", win_result: str = "", has_local_sync: bool = True, exit_code: int = 0, run_id: str = "", run_url: str = "", event_data: dict[str, Any] | None = None, result_data: dict[str, Any] | None = None, remote_cleanup_data: dict[str, Any] | None = None, write_summary: bool = True, summary_path: str | None = None, requester: ApiRequester = default_api_request, now_iso: str = "") -> tuple[int, dict[str, Any]]:
     if not REPO_SLUG_RE.fullmatch(repo):
         return 1, {"ok": False, "stage": stage, "reason": f"invalid repo slug: {repo!r}"}
     ts, warnings, updated, summaries = now_iso or _iso_utc(), [], [], []
@@ -774,15 +874,56 @@ def execute_update(*, stage: str, repo: str, default_branch: str, max_rounds: in
     ev_pr = int(pr_obj["number"]) if pr_obj and _pos_int(pr_obj.get("number")) else None
     explicit_prs = [int(t) for t in dict.fromkeys(re.split(r"[\s,]+", (prs_raw or "").strip())) if re.fullmatch(r"[1-9][0-9]*", t)]
 
-    if stage == "pr-check":
+    if stage == "pr-check-start":
         tpr = pr_number or ev_pr
         sha = _clean_sha(head_sha) or _clean_sha((pr_obj.get("head") or {}).get("sha") if pr_obj else "")
-        can = bool(tpr and token and (_same_repo(pr_obj, repo) if pr_obj else _same_repo(_fetch_pr(repo, tpr, token, requester), repo)))
-        st, ok, w = _upsert_card(repo, tpr or 0, token, max_rounds, review_model, sha, lambda s: apply_pr_check(s, head_sha=sha, linux_result=linux_result, win_result=win_result, run_id=run_id, run_url=run_url, now_iso=ts), can, requester, ts)
+        if not sync_labels or not tpr or not token or (pr_obj and not _same_repo(pr_obj, repo)):
+            return 0, {"ok": True, "stage": stage, "updated_prs": []}
+        meta = _fetch_pr(repo, tpr, token, requester) or pr_obj
+        if not _is_active_target_pr(meta, repo, default_branch, sha):
+            return 0, {"ok": True, "stage": stage, "updated_prs": []}
+        changed, lw = _sync_running_labels(repo, tpr, meta, stale_targets=(escalation_label, ready_to_merge_label), in_progress_label=in_progress_label, block_labels=block_labels, token=token, req=requester)
+        warnings.extend(lw)
+        if changed:
+            updated.append(tpr)
+        write_summary = False
+    elif stage == "pr-check":
+        tpr = pr_number or ev_pr
+        sha = _clean_sha(head_sha) or _clean_sha((pr_obj.get("head") or {}).get("sha") if pr_obj else "")
+        fetched_meta = _fetch_pr(repo, tpr, token, requester) if (tpr and token and (not pr_obj or _same_repo(pr_obj, repo))) else None
+        meta = fetched_meta or pr_obj
+        can = bool(tpr and token and _same_repo(meta, repo))
+        prev_sha_box: list[str] = []
+
+        def _mut_pr_check(s: dict[str, Any]) -> bool:
+            prev_sha_box.append(str(s.get("head_sha") or ""))
+            return apply_pr_check(s, head_sha=sha, linux_result=linux_result, win_result=win_result, run_id=run_id, run_url=run_url, now_iso=ts)
+
+        st, ok, w = _upsert_card(repo, tpr or 0, token, max_rounds, review_model, sha, _mut_pr_check, can, requester, ts)
         if w:
             warnings.append(w)
         if ok and tpr:
             updated.append(tpr)
+        if sync_labels and can and tpr and meta and not st.get("merged"):
+            gate_ok, cancelled, _, _, _ = _classify_pr_check(linux_result, win_result)
+            live = _clean_sha((meta.get("head") or {}).get("sha"))
+            same_live = fetched_meta is not None and (not sha or live == sha)
+            if _is_active_target_pr(meta, repo, default_branch, sha):
+                if cancelled:
+                    if same_live and in_progress_label:
+                        _, _, lw_one = _remove_pr_label(repo, tpr, _pr_label_names(meta), in_progress_label, token, requester)
+                        if lw_one:
+                            warnings.append(lw_one)
+                else:
+                    prev_sha = prev_sha_box[0] if prev_sha_box else ""
+                    head_changed = bool(prev_sha and sha and prev_sha != sha)
+                    targets = (escalation_label, ready_to_merge_label) if head_changed else ((escalation_label,) if gate_ok else (ready_to_merge_label,))
+                    _, lw = _sync_running_labels(repo, tpr, meta, stale_targets=targets, in_progress_label=in_progress_label, block_labels=block_labels, token=token, req=requester)
+                    warnings.extend(lw)
+            elif same_live and in_progress_label and meta.get("draft"):
+                _, _, lw_one = _remove_pr_label(repo, tpr, _pr_label_names(meta), in_progress_label, token, requester)
+                if lw_one:
+                    warnings.append(lw_one)
         summaries.append(st)
     elif stage == "autopilot-start":
         wrp, wrs, wrc = _wr_pr(event_data, default_branch)
@@ -790,12 +931,12 @@ def execute_update(*, stage: str, repo: str, default_branch: str, max_rounds: in
         if not tpr or not token or wrc.upper() in CANCELLED_CONCLUSIONS:
             return 0, {"ok": True, "stage": stage, "updated_prs": []}
         meta = _fetch_pr(repo, tpr, token, requester)
+        if not _is_active_target_pr(meta, repo, default_branch, sha):
+            return 0, {"ok": True, "stage": stage, "updated_prs": []}
         live = _clean_sha((meta.get("head") or {}).get("sha")) if meta else ""
-        if not meta or not _same_repo(meta, repo) or str(meta.get("state") or "").lower() != "open" or meta.get("draft") or (sha and live and sha != live):
-            return 0, {"ok": True, "stage": stage, "updated_prs": []}
-        base_ref = str(((meta.get("base") or {}).get("ref")) or "").strip()
-        if base_ref and base_ref != default_branch:
-            return 0, {"ok": True, "stage": stage, "updated_prs": []}
+        if sync_labels:
+            _, lw = _sync_running_labels(repo, tpr, meta, stale_targets=(escalation_label, ready_to_merge_label), in_progress_label=in_progress_label, block_labels=block_labels, token=token, req=requester)
+            warnings.extend(lw)
         _, ok, w = _upsert_card(repo, tpr, token, max_rounds, review_model, live or sha, lambda s: apply_autopilot_start(s, head_sha=live or sha, pr_check_conclusion=wrc, review_model=review_model, run_id=run_id, run_url=run_url, now_iso=ts), True, requester, ts)
         if w:
             warnings.append(w)
@@ -811,6 +952,7 @@ def execute_update(*, stage: str, repo: str, default_branch: str, max_rounds: in
         sha = _clean_sha((result_data or {}).get("head_sha") if isinstance(result_data, dict) else "") or _clean_sha(head_sha) or wrs
         can = bool(token and not (isinstance(result_data, dict) and result_data.get("reason") == "fork-pr"))
         live = ""
+        meta = None
         if can:
             meta = _fetch_pr(repo, tpr, token, requester)
             if meta is None:
@@ -827,6 +969,10 @@ def execute_update(*, stage: str, repo: str, default_branch: str, max_rounds: in
             warnings.append(w)
         if ok:
             updated.append(tpr)
+        if sync_labels and can and meta is not None and not isinstance(result_data, dict) and in_progress_label and (not live or not sha or live == sha):
+            _, _, lw_one = _remove_pr_label(repo, tpr, _pr_label_names(meta), in_progress_label, token, requester)
+            if lw_one:
+                warnings.append(lw_one)
         summaries.append(st)
     elif stage in {"release-sync", "local-sync"}:
         ev_same = _same_repo(pr_obj, repo) if pr_obj else False
@@ -838,11 +984,12 @@ def execute_update(*, stage: str, repo: str, default_branch: str, max_rounds: in
         for num in list(dict.fromkeys(raw_t + explicit_prs))[:20]:
             br = head_branch or (str((pr_obj.get("head") or {}).get("ref") or "").strip() if pr_obj and num == ev_pr else "")
             can = bool(token)
-            if can and not (num == ev_pr and ev_same):
-                meta = _fetch_pr(repo, num, token, requester)
-                can = _same_repo(meta, repo)
-                if meta and not br:
-                    br = str((meta.get("head") or {}).get("ref") or "").strip()
+            src_meta = pr_obj if (num == ev_pr and ev_same) else None
+            if can and src_meta is None:
+                src_meta = _fetch_pr(repo, num, token, requester)
+                can = _same_repo(src_meta, repo)
+                if src_meta and not br:
+                    br = str((src_meta.get("head") or {}).get("ref") or "").strip()
             init_sha = _clean_sha((pr_obj.get("head") or {}).get("sha")) if stage == "release-sync" and pr_obj and num == ev_pr else ""
             mut = (lambda s, _n=num: apply_release_sync(s, _n, result_data, remote_cleanup=remote_cleanup_data if _n == ev_pr else None, has_local_sync=has_local_sync, exit_code=exit_code, run_id=run_id, run_url=run_url, now_iso=ts)) if stage == "release-sync" else (lambda s, _b=br: apply_local_sync(s, result_data, head_branch=_b, exit_code=exit_code, run_id=run_id, run_url=run_url, now_iso=ts))
             st, ok, w = _upsert_card(repo, num, token, max_rounds, review_model, init_sha, mut, can, requester, ts)
@@ -850,6 +997,10 @@ def execute_update(*, stage: str, repo: str, default_branch: str, max_rounds: in
                 warnings.append(w)
             if ok:
                 updated.append(num)
+            if sync_labels and stage == "release-sync" and can and src_meta is not None and in_progress_label:
+                _, _, lw_one = _remove_pr_label(repo, num, _pr_label_names(src_meta), in_progress_label, token, requester)
+                if lw_one:
+                    warnings.append(lw_one)
             if len(summaries) < 3:
                 summaries.append(st)
     else:
@@ -869,7 +1020,7 @@ def execute_update(*, stage: str, repo: str, default_branch: str, max_rounds: in
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Update idempotent PR automation loop Mermaid status card")
     u = p.add_subparsers(dest="command", required=True).add_parser("update")
-    u.add_argument("--stage", required=True, choices=("pr-check", "autopilot-start", "autopilot-end", "release-sync", "local-sync"))
+    u.add_argument("--stage", required=True, choices=("pr-check-start", "pr-check", "autopilot-start", "autopilot-end", "release-sync", "local-sync"))
     u.add_argument("--policy", type=Path, default=Path(".autopilot/policy.json"))
     for flag in ("--repo", "--prs", "--head-sha", "--head-branch", "--linux-result", "--win-result", "--run-id", "--run-url"):
         u.add_argument(flag, default="")
@@ -879,6 +1030,7 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--has-local-sync", default="true")
     u.add_argument("--exit-code", type=int, default=0)
     u.add_argument("--no-summary", action="store_true")
+    u.add_argument("--no-label-sync", action="store_true")
     u.add_argument("--non-blocking", action="store_true")
     return p
 
@@ -893,6 +1045,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     rid_num = re.sub(r"[^0-9]", "", run_id)
     run_url = (args.run_url or (f"https://github.com/{repo}/actions/runs/{rid_num}" if rid_num and REPO_SLUG_RE.fullmatch(repo) else "")).strip()
     ev_path = args.event_path or (Path(ep) if (ep := os.environ.get("GITHUB_EVENT_PATH", "").strip()) else None)
+    mg = pol.get("merge_gate") if isinstance(pol.get("merge_gate"), dict) else {}
+    am = mg.get("auto_merge") if isinstance(mg.get("auto_merge"), dict) else {}
+    esc_label, ready_label, in_progress_label, block_labels = _resolve_status_labels(pol)
     rc, info = execute_update(
         stage=args.stage,
         repo=repo,
@@ -900,6 +1055,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_rounds=int(rev["max_auto_fix_rounds"]) if _pos_int(rev.get("max_auto_fix_rounds")) else DEFAULT_MAX_ROUNDS,
         review_model=_tok(rev.get("model") or "", 48) or DEFAULT_MODEL,
         token=(os.environ.get("GITHUB_TOKEN") or "").strip(),
+        escalation_label=esc_label,
+        ready_to_merge_label=ready_label,
+        in_progress_label=in_progress_label,
+        block_labels=block_labels,
+        sync_labels=not (bool(args.no_label_sync) or bool(am.get("dry_run", False))),
         pr_number=args.pr,
         prs_raw=args.prs,
         head_sha=args.head_sha,

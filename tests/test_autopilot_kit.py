@@ -1644,6 +1644,223 @@ class AutopilotKitTests(unittest.TestCase):
         self.assertIsNotNone(dec_legacy)
         self.assertEqual(STATUS_CARD._fast_track_label(dec_legacy), "纯发版快道")
 
+    def test_in_progress_label_lifecycle_and_templates(self) -> None:
+        from unittest import mock
+
+        base_policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        self.assertEqual(MERGE_GATE.resolve_status_labels(base_policy), ("needs-human", "ready-to-merge", "autopilot-running"))
+        self.assertEqual(STATUS_CARD._resolve_status_labels(base_policy)[:3], ("needs-human", "ready-to-merge", "autopilot-running"))
+
+        pol_omitted = json.loads(json.dumps(base_policy))
+        pol_omitted["merge_gate"]["auto_merge"].pop("in_progress_label")
+        self.assertEqual(MERGE_GATE.resolve_status_labels(pol_omitted)[2], "autopilot-running")
+        self.assertEqual(STATUS_CARD._resolve_status_labels(pol_omitted)[2], "autopilot-running")
+
+        for raw_val, expected in (("ci-running", "ci-running"), ("", ""), (None, ""), ("hold", ""), ("needs-human", ""), ("ready-to-merge", "")):
+            pol_v = json.loads(json.dumps(base_policy))
+            pol_v["merge_gate"]["auto_merge"]["in_progress_label"] = raw_val
+            self.assertEqual(MERGE_GATE.resolve_status_labels(pol_v)[2], expected, raw_val)
+            self.assertEqual(STATUS_CARD._resolve_status_labels(pol_v)[2], expected, raw_val)
+
+        sha1, sha2 = "1" * 40, "2" * 40
+
+        def _make_pr_api(sha: str, labels: list[str], *, repo_full: str = "Acme/demo", state: str = "open", draft: bool = False, base_ref: str = "main") -> dict:
+            return {
+                "number": 100,
+                "state": state,
+                "draft": draft,
+                "head": {"sha": sha, "ref": "feat/x", "repo": {"full_name": repo_full}},
+                "base": {"ref": base_ref},
+                "labels": [{"name": nm} for nm in labels],
+            }
+
+        def _run_card(stage: str, pr_api: dict | None, *, card_sha: str = "", delete_code: int = 204, **kw):
+            calls: list[tuple[str, str, object]] = []
+            comments = []
+            if card_sha:
+                st0 = STATUS_CARD.make_initial_state(100, head_sha=card_sha)
+                comments = [{"id": 7, "user": {"login": "github-actions[bot]"}, "body": STATUS_CARD.render_card_markdown(st0)}]
+
+            def _req(method: str, url: str, _token: str, payload):
+                calls.append((method, url, payload))
+                if method == "GET" and url.endswith("/pulls/100"):
+                    return (200, pr_api, "") if pr_api is not None else (404, None, "not found")
+                if method == "GET" and "/issues/100/comments" in url:
+                    return 200, comments, ""
+                if method == "DELETE" and "/issues/100/labels/" in url:
+                    return delete_code, None, ("" if delete_code in (200, 204, 404) else f"HTTP {delete_code}")
+                if method in ("POST", "PATCH"):
+                    return 200, {}, ""
+                return 404, None, "unexpected"
+
+            rc, info = STATUS_CARD.execute_update(
+                stage=stage,
+                repo="Acme/demo",
+                default_branch="main",
+                max_rounds=2,
+                review_model="gemini-4-carbon-medium",
+                token="tok",
+                pr_number=100,
+                write_summary=False,
+                requester=_req,
+                **kw,
+            )
+            return rc, info, calls
+
+        # pr-check-start swaps stale needs-human -> blue autopilot-running
+        rc, info, calls = _run_card("pr-check-start", _make_pr_api(sha2, ["needs-human"]), head_sha=sha2)
+        self.assertEqual((rc, info["updated_prs"]), (0, [100]), info)
+        self.assertTrue(any(m == "DELETE" and u.endswith("/labels/needs-human") for m, u, _ in calls), calls)
+        self.assertTrue(any(m == "POST" and u.endswith("/repos/Acme/demo/labels") and p["name"] == "autopilot-running" and p["color"] == "0969DA" for m, u, p in calls), calls)
+        self.assertTrue(any(m == "POST" and u.endswith("/issues/100/labels") and p == {"labels": ["autopilot-running"]} for m, u, p in calls), calls)
+
+        # pr-check-start guards: fork PR, superseded SHA, block label (drops running only), disabled running label, 403 DELETE, sync_labels=False
+        _, _, c_fork = _run_card("pr-check-start", _make_pr_api(sha2, ["needs-human"], repo_full="Other/demo"), head_sha=sha2)
+        self.assertFalse(any(m in ("DELETE", "POST") for m, _, _ in c_fork))
+        _, _, c_sup = _run_card("pr-check-start", _make_pr_api(sha2, ["needs-human"]), head_sha=sha1)
+        self.assertFalse(any(m in ("DELETE", "POST") for m, _, _ in c_sup))
+        _, _, c_hold = _run_card("pr-check-start", _make_pr_api(sha2, ["hold", "needs-human", "autopilot-running"]), head_sha=sha2)
+        self.assertEqual([u.rsplit("/", 1)[-1] for m, u, _ in c_hold if m == "DELETE"], ["autopilot-running"])
+        self.assertFalse(any(m == "POST" for m, _, _ in c_hold))
+        _, _, c_clear_only = _run_card("pr-check-start", _make_pr_api(sha2, ["needs-human"]), head_sha=sha2, in_progress_label="")
+        self.assertTrue(any(m == "DELETE" and u.endswith("/labels/needs-human") for m, u, _ in c_clear_only))
+        self.assertFalse(any(m == "POST" for m, _, _ in c_clear_only))
+        rc_403, _, c_403 = _run_card("pr-check-start", _make_pr_api(sha2, ["needs-human"]), head_sha=sha2, delete_code=403)
+        self.assertEqual(rc_403, 1)
+        self.assertFalse(any(m == "POST" and u.endswith("/issues/100/labels") for m, u, _ in c_403))
+        _, _, c_nosync = _run_card("pr-check-start", _make_pr_api(sha2, ["needs-human"]), head_sha=sha2, sync_labels=False)
+        self.assertEqual(c_nosync, [])
+
+        # pr-check stage transitions: new head swaps ready-to-merge; same-SHA pass preserves ready-to-merge but swaps needs-human; same-SHA fail preserves needs-human; cancelled removes running
+        _, _, c_new = _run_card("pr-check", _make_pr_api(sha2, ["ready-to-merge"]), card_sha=sha1, head_sha=sha2, linux_result="failure")
+        self.assertTrue(any(m == "DELETE" and u.endswith("/labels/ready-to-merge") for m, u, _ in c_new))
+        self.assertTrue(any(m == "POST" and u.endswith("/issues/100/labels") and p == {"labels": ["autopilot-running"]} for m, u, p in c_new))
+        _, _, c_keep_ready = _run_card("pr-check", _make_pr_api(sha1, ["ready-to-merge"]), card_sha=sha1, head_sha=sha1, linux_result="success")
+        self.assertFalse(any(m == "DELETE" for m, _, _ in c_keep_ready))
+        _, _, c_rerun_ok = _run_card("pr-check", _make_pr_api(sha1, ["needs-human"]), card_sha=sha1, head_sha=sha1, linux_result="success")
+        self.assertTrue(any(m == "DELETE" and u.endswith("/labels/needs-human") for m, u, _ in c_rerun_ok))
+        _, _, c_rerun_fail = _run_card("pr-check", _make_pr_api(sha1, ["needs-human"]), card_sha=sha1, head_sha=sha1, linux_result="failure")
+        self.assertFalse(any(m == "DELETE" for m, _, _ in c_rerun_fail))
+        _, _, c_cancel = _run_card("pr-check", _make_pr_api(sha2, ["autopilot-running"]), card_sha=sha2, head_sha=sha2, linux_result="cancelled")
+        self.assertEqual([u.rsplit("/", 1)[-1] for m, u, _ in c_cancel if m == "DELETE"], ["autopilot-running"])
+
+        # autopilot-start, autopilot-end (crash without JSON), and release-sync manual merge cleanup
+        _, _, c_as = _run_card("autopilot-start", _make_pr_api(sha2, ["needs-human"]), head_sha=sha2)
+        self.assertTrue(any(m == "DELETE" and u.endswith("/labels/needs-human") for m, u, _ in c_as))
+        self.assertTrue(any(m == "POST" and u.endswith("/issues/100/labels") and p == {"labels": ["autopilot-running"]} for m, u, p in c_as))
+        _, _, c_ae = _run_card("autopilot-end", _make_pr_api(sha2, ["autopilot-running"]), head_sha=sha2, result_data=None, exit_code=1)
+        self.assertEqual([u.rsplit("/", 1)[-1] for m, u, _ in c_ae if m == "DELETE"], ["autopilot-running"])
+        _, _, c_rs = _run_card("release-sync", _make_pr_api(sha2, ["autopilot-running"], state="closed"), result_data={"status": "noop"})
+        self.assertEqual([u.rsplit("/", 1)[-1] for m, u, _ in c_rs if m == "DELETE"], ["autopilot-running"])
+
+        # run_autopilot: swaps needs-human -> autopilot-running before AI review, then removes tracked running label on reviewer-error
+        base_pr = {
+            "number": 100,
+            "title": "fix: demo",
+            "url": "https://github.com/Acme/demo/pull/100",
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefName": "feat/x",
+            "headRefOid": sha2,
+            "baseRefName": "main",
+            "isCrossRepository": False,
+            "author": {"login": "Acme"},
+            "labels": [{"name": "needs-human"}],
+            "changedFiles": 1,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviews": [],
+            "statusCheckRollup": [{"__typename": "CheckRun", "workflowName": "PR Check", "name": "PR Gate (pr-gate)", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        cmds: list[list[str]] = []
+        seen_during_review: list[list[str]] = []
+
+        def _fake_runner(pr_snapshot: dict):
+            def _run(cmd, **_kw):
+                c = list(cmd)
+                cmds.append(c)
+                if c[:3] == ["gh", "pr", "view"]:
+                    return subprocess.CompletedProcess(c, 0, json.dumps(pr_snapshot), "")
+                if "issues/100/comments" in " ".join(c):
+                    return subprocess.CompletedProcess(c, 0, "[]", "")
+                return subprocess.CompletedProcess(c, 0, "", "")
+            return _run
+
+        def _fail_agy(*_a, **_kw):
+            seen_during_review.extend(cmds)
+            return None, "boom"
+
+        with mock.patch.object(PR_REV, "find_agy_executable", return_value="agy"), \
+             mock.patch.object(PR_REV, "extract_git_archive_safe", return_value=(True, "")), \
+             mock.patch.object(PR_REV, "compute_pr_diff_bundle", return_value=("stat", ["app/a.py"], "diff", False, "")), \
+             mock.patch.object(PR_REV, "run_agy_exec", side_effect=_fail_agy):
+            rc_err, res_err = PR_REV.run_autopilot(repo="Acme/demo", policy=base_policy, repo_root=REPO_ROOT, pr_number=100, runner=_fake_runner(base_pr), sleep_fn=lambda _s: None)
+        self.assertEqual((rc_err, res_err["status"]), (1, "reviewer-error"))
+        self.assertTrue(any("--remove-label" in c and "needs-human" in c for c in seen_during_review), seen_during_review)
+        self.assertTrue(any("--add-label" in c and "autopilot-running" in c for c in seen_during_review), seen_during_review)
+        post_review = cmds[len(seen_during_review):]
+        self.assertTrue(any("--remove-label" in c and "autopilot-running" in c for c in post_review), post_review)
+        self.assertTrue(any("--add-label" in c and "needs-human" in c for c in post_review), post_review)
+
+        # run_autopilot: merge clears autopilot-running even if refreshed guard_meta lags behind GraphQL write
+        cmds.clear()
+        approved_payload = {"verdict": "APPROVE", "summary": "ok", "blocking_findings": [], "advisory_notes": []}
+        stale_gate_pr = {
+            **base_pr,
+            "labels": [{"name": "needs-human"}],
+            "reviews": [{"author": {"login": base_policy["review"]["bot_login"]}, "state": "APPROVED", "commit": {"oid": sha2}, "submittedAt": "2026-12-09T12:00:00Z"}],
+        }
+        with mock.patch.object(PR_REV, "find_agy_executable", return_value="agy"), \
+             mock.patch.object(PR_REV, "extract_git_archive_safe", return_value=(True, "")), \
+             mock.patch.object(PR_REV, "compute_pr_diff_bundle", return_value=("stat", ["app/a.py"], "diff", False, "")), \
+             mock.patch.object(PR_REV, "run_agy_exec", return_value=(approved_payload, "")), \
+             mock.patch.object(PR_REV, "validate_review_payload", return_value=(approved_payload, [])), \
+             mock.patch.object(PR_REV, "submit_bot_review", return_value=(True, False, "")), \
+             mock.patch.object(PR_REV.merge_gate, "fetch_pr_data", return_value=(stale_gate_pr, "")), \
+             mock.patch.object(PR_REV.merge_gate, "fetch_pr_files", return_value=([{"filename": "app/a.py", "additions": 1, "deletions": 0}], "")), \
+             mock.patch.object(PR_REV.merge_gate, "execute_squash_merge", return_value=(True, "merged")):
+            rc_ok, res_ok = PR_REV.run_autopilot(repo="Acme/demo", policy=base_policy, repo_root=REPO_ROOT, pr_number=100, runner=_fake_runner(base_pr), sleep_fn=lambda _s: None)
+        self.assertEqual((rc_ok, res_ok["status"]), (0, "merged"), res_ok)
+        self.assertTrue(any("--remove-label" in c and "autopilot-running" in c for c in cmds), cmds)
+
+        # run_autopilot: autofix-pushed adds autopilot-running; draft/hold clear it; superseded keeps it; dry-run touches nothing
+        cmds.clear()
+        ev_fail = {"workflow_run": {"id": 9, "event": "pull_request", "head_sha": sha2, "conclusion": "failure", "pull_requests": [{"number": 100, "base": {"ref": "main"}}]}}
+        with mock.patch.object(PR_REV.merge_gate, "fetch_pr_files", return_value=([{"filename": "app/a.py", "additions": 1, "deletions": 0}], "")), \
+             mock.patch.object(PR_REV._pr_autofix, "fetch_failed_run_log", return_value=("err", "")), \
+             mock.patch.object(PR_REV, "_invoke_autofix_safe", return_value=("pushed", {"round": 1, "fix_sha": "3" * 40, "trigger": "ci-failed"})):
+            rc_af, res_af = PR_REV.run_autopilot(repo="Acme/demo", policy=base_policy, repo_root=REPO_ROOT, event_data=ev_fail, runner=_fake_runner({**base_pr, "labels": []}))
+        self.assertEqual((rc_af, res_af["status"]), (0, "autofix-pushed"))
+        self.assertTrue(any("--add-label" in c and "autopilot-running" in c for c in cmds), cmds)
+
+        for skip_pr in (
+            {**base_pr, "isDraft": True, "labels": [{"name": "autopilot-running"}, {"name": "needs-human"}]},
+            {**base_pr, "labels": [{"name": "hold"}, {"name": "autopilot-running"}, {"name": "needs-human"}]},
+        ):
+            cmds.clear()
+            rc_sk, res_sk = PR_REV.run_autopilot(repo="Acme/demo", policy=base_policy, repo_root=REPO_ROOT, pr_number=100, runner=_fake_runner(skip_pr))
+            self.assertEqual((rc_sk, res_sk["status"]), (0, "skipped"))
+            self.assertEqual([c[c.index("--remove-label") + 1] for c in cmds if "--remove-label" in c], ["autopilot-running"])
+
+        cmds.clear()
+        ev_sup = {"workflow_run": {"id": 8, "event": "pull_request", "head_sha": sha1, "conclusion": "success", "pull_requests": [{"number": 100, "base": {"ref": "main"}}]}}
+        rc_sp, res_sp = PR_REV.run_autopilot(repo="Acme/demo", policy=base_policy, repo_root=REPO_ROOT, event_data=ev_sup, runner=_fake_runner({**base_pr, "labels": [{"name": "autopilot-running"}]}))
+        self.assertEqual((rc_sp, res_sp["status"]), (0, "skipped"))
+        self.assertFalse(any("--remove-label" in c or "--add-label" in c for c in cmds), cmds)
+
+        cmds.clear()
+        rc_dr, _ = PR_REV.run_autopilot(repo="Acme/demo", policy=base_policy, repo_root=REPO_ROOT, pr_number=100, dry_run_override=True, runner=_fake_runner({**base_pr, "isDraft": True, "labels": [{"name": "autopilot-running"}]}))
+        self.assertEqual(rc_dr, 0)
+        self.assertFalse(any("--remove-label" in c or "--add-label" in c for c in cmds), cmds)
+
+        # Workflow templates wire early pr-check-start label sync from trusted main and guard dry_run dispatch
+        pr_check_wf = (REPO_ROOT / "templates/.github/workflows/pr-check.yml").read_text(encoding="utf-8")
+        self.assertIn("--stage pr-check-start", pr_check_wf)
+        self.assertIn("github.event.action == 'synchronize'", pr_check_wf)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", pr_check_wf)
+        pr_ap_wf = (REPO_ROOT / "templates/.github/workflows/pr-autopilot.yml").read_text(encoding="utf-8")
+        self.assertIn("--no-label-sync", pr_ap_wf)
+
 
 if __name__ == "__main__":
     unittest.main()
