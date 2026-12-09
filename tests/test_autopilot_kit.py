@@ -1306,6 +1306,33 @@ class AutopilotKitTests(unittest.TestCase):
         r_bf, _ = watch.evaluate_pr("Acme/demo", {**base, "headRefOid": sha2, "statusCheckRollup": pending, "comments": [fresh_bf]}, {})
         self.assertEqual((r_bf["action"], r_bf["cancel_schedule"], r_bf["reason"]), ("notify_needs_human", True, "fetch-autopilot-kit-failed"))
 
+    def test_notify_downstream_workflow_security_and_tag_glob(self) -> None:
+        import ast
+        import re
+        import textwrap
+
+        raw = (REPO_ROOT / ".github/workflows/notify-downstream.yml").read_bytes()
+        self.assertNotIn(b"\r\n", raw)
+        wf = raw.decode("utf-8")
+        for needle in (
+            '- "v*.*.*"',
+            "permissions: {}",
+            "secrets.DOWNSTREAM_DISPATCH_REPOS",
+            "secrets.DOWNSTREAM_DISPATCH_TOKEN",
+            "::add-mask::",
+            "autopilot-kit-released",
+        ):
+            self.assertIn(needle, wf)
+        # Ensure embedded Python heredoc parses cleanly and enforces strict stable SemVer tags
+        body = textwrap.dedent(wf.split("<<'PY'\n", 1)[1].rsplit("\n          PY", 1)[0])
+        ast.parse(body)
+        m = re.search(r'SEMVER_TAG_RE = re\.compile\(r"([^"]+)"\)', body)
+        self.assertIsNotNone(m)
+        pat = re.compile(m.group(1))
+        self.assertTrue(pat.fullmatch("v1.3.4"))
+        self.assertIsNone(pat.fullmatch("v1.4.0-rc.1"))
+        self.assertIsNone(pat.fullmatch("v01.2.3"))
+
 
 if __name__ == "__main__":
     unittest.main()

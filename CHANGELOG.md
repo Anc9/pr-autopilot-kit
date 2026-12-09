@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-09
+
+### Features
+- 新增纯标准库只读单 PR 会话巡检脚本 `scripts/pr_watch_check.py`（`76e2ca9`）：单次 `gh pr view` 返回紧凑 JSON `action`（`done_merged` / `done_closed` / `notify_ready` / `notify_pr_check_failed` / `notify_needs_human` / `noop` / `error`），支持按 `PR + head_sha` 落盘去重、附带非 `pr-gate` 失败日志尾行及按 SHA / 时间戳过滤旧标签与旧暂停标记，并复用 `pr_status_card` 与 `pr_auto_review` 真实输出补充回归单测。
+- 新增通用下游发版通知工作流 `.github/workflows/notify-downstream.yml`：推送 `v*.*.*` 标签（内联严格稳定 SemVer 正则校验，跳过预发布标签）或手动 `workflow_dispatch` 时，以 `permissions: {}` 从加密 Secrets `DOWNSTREAM_DISPATCH_REPOS` 与 `DOWNSTREAM_DISPATCH_TOKEN` 读取配置（逐项 `::add-mask::`，日志仅输出序号与 HTTP 状态码，未配置时自动跳过），向下游发送 `repository_dispatch` 事件 `autopilot-kit-released`，并在 `tests/test_autopilot_kit.py` 补充安全与语法契约单测。
+
 ## [1.3.3] - 2026-12-09
 
 ### Fixed
