@@ -1,0 +1,214 @@
+name: Auto Release & Changelog Sync
+
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      prs:
+        description: "Optional comma-separated merged PR numbers (empty = catch up unarchived merged PRs)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Validate and build plan without pushing release commits/tags"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  release-sync:
+    name: Archive Changelog & SemVer Tag
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main') }}
+    concurrency:
+      group: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run == 'true') && format('release-sync-dry-run-{0}', github.run_id) || 'release-sync-main' }}
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout trusted main baseline
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Align local main branch with origin/main
+        run: |
+          set -euo pipefail
+          git fetch origin --tags --prune
+          git checkout -B main origin/main
+
+      - name: Run atomic release and changelog sync
+        id: run_release
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GIT_AUTHOR_NAME: "github-actions[bot]"
+          GIT_AUTHOR_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
+          GIT_COMMITTER_NAME: "github-actions[bot]"
+          GIT_COMMITTER_EMAIL: "41898282+github-actions[bot]@users.noreply.github.com"
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PRS: ${{ github.event.inputs.prs }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          ARGS=(python3 -X utf8 -B scripts/ci/auto_release_changelog.py --policy .autopilot/policy.json)
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            ARGS+=(--manual)
+            if [ -n "${INPUT_PRS}" ]; then
+              ARGS+=(--prs "${INPUT_PRS}")
+            fi
+            if [ "${INPUT_DRY_RUN}" = "true" ]; then
+              ARGS+=(--dry-run)
+            else
+              ARGS+=(--push)
+            fi
+          else
+            ARGS+=(--event-path "${GITHUB_EVENT_PATH}" --push)
+          fi
+          RELEASE_RES_FILE="${RUNNER_TEMP}/release-sync-result-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          rc=0
+          "${ARGS[@]}" | tee "${RELEASE_RES_FILE}" || rc=$?
+          if [ -n "${GITHUB_ENV:-}" ]; then
+            printf 'RELEASE_RES_FILE=%s\nRELEASE_EXIT_CODE=%s\n' "${RELEASE_RES_FILE}" "${rc}" >> "${GITHUB_ENV}"
+          fi
+          exit "${rc}"
+
+      - name: Ensure merged same-repo remote branch is deleted
+        if: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.merged == true }}
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REMOTE_CLEAN_FILE="${RUNNER_TEMP}/remote-cleanup-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          rc=0
+          python3 -X utf8 -B scripts/ci/cleanup_merged_branches.py \
+            --policy .autopilot/policy.json \
+            --event-path "${GITHUB_EVENT_PATH}" \
+            --delete-remote-only | tee "${REMOTE_CLEAN_FILE}" || rc=$?
+          if [ -n "${GITHUB_ENV:-}" ]; then
+            printf 'REMOTE_CLEAN_FILE=%s\n' "${REMOTE_CLEAN_FILE}" >> "${GITHUB_ENV}"
+          fi
+          exit "${rc}"
+
+      - name: Update PR loop status card & summary
+        if: always() && steps.run_release.outcome != 'cancelled'
+        continue-on-error: true
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_PRS: ${{ github.event.inputs.prs }}
+          HAS_LOCAL_SYNC: ${{ vars.AUTOPILOT_LOCAL_REPO_ROOT != '' }}
+          STEP_OUTCOME: ${{ steps.run_release.outcome }}
+        run: |
+          if [ ! -f scripts/ci/pr_status_card.py ]; then
+            exit 0
+          fi
+          DEF_RC=0
+          if [ "${STEP_OUTCOME:-}" = "failure" ]; then DEF_RC=1; fi
+          CARD_ARGS=(python3 -X utf8 -B scripts/ci/pr_status_card.py update --stage release-sync --policy .autopilot/policy.json --has-local-sync "${HAS_LOCAL_SYNC}" --exit-code "${RELEASE_EXIT_CODE:-${DEF_RC}}" --non-blocking)
+          if [ -n "${RELEASE_RES_FILE:-}" ] && [ -f "${RELEASE_RES_FILE}" ]; then
+            CARD_ARGS+=(--result-file "${RELEASE_RES_FILE}")
+          fi
+          if [ -n "${REMOTE_CLEAN_FILE:-}" ] && [ -f "${REMOTE_CLEAN_FILE}" ]; then
+            CARD_ARGS+=(--remote-cleanup-file "${REMOTE_CLEAN_FILE}")
+          fi
+          if [ -n "${INPUT_PRS:-}" ]; then
+            CARD_ARGS+=(--prs "${INPUT_PRS}")
+          fi
+          "${CARD_ARGS[@]}"
+
+  local-sync-cleanup:
+    name: Sync Local Main & Clean Merged Branches (self-hosted)
+    needs: [release-sync]
+    if: ${{ !cancelled() && needs.release-sync.result == 'success' && vars.AUTOPILOT_LOCAL_REPO_ROOT != '' }}
+    permissions:
+      contents: read
+      pull-requests: write
+    concurrency:
+      group: local-sync-cleanup-main
+      cancel-in-progress: false
+      queue: max
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 10
+    steps:
+      - name: Checkout trusted main baseline
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Fast-forward local main and remove clean merged worktrees/branches
+        id: run_local_sync
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUTOPILOT_LOCAL_REPO_ROOT: ${{ vars.AUTOPILOT_LOCAL_REPO_ROOT }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pyArgs = @('-X', 'utf8', '-B', 'scripts/ci/cleanup_merged_branches.py', '--policy', '.autopilot/policy.json', '--local-repo', $env:AUTOPILOT_LOCAL_REPO_ROOT, '--sync-local')
+          if ($env:EVENT_NAME -eq 'pull_request_target' -and $env:GITHUB_EVENT_PATH -and (Test-Path -LiteralPath $env:GITHUB_EVENT_PATH)) {
+            $pyArgs += @('--event-path', $env:GITHUB_EVENT_PATH)
+          }
+          if ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:INPUT_DRY_RUN -eq 'true') {
+            $pyArgs += '--dry-run'
+          }
+          $resultFile = Join-Path $env:RUNNER_TEMP ("local-sync-result-" + [guid]::NewGuid().ToString("N") + ".json")
+          $prevEnc = [Console]::OutputEncoding
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          try {
+            $outLines = & python @pyArgs
+            $exitCode = $LASTEXITCODE
+          } finally {
+            [Console]::OutputEncoding = $prevEnc
+          }
+          $outText = if ($null -ne $outLines) { (@($outLines) | ForEach-Object { "$_" }) -join "`n" } else { "" }
+          if ($outText) {
+            Write-Output $outText
+          }
+          [System.IO.File]::WriteAllText($resultFile, $outText, [System.Text.UTF8Encoding]::new($false))
+          if ($env:GITHUB_ENV) {
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "LOCAL_SYNC_RESULT_FILE=$resultFile"
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "LOCAL_SYNC_EXIT_CODE=$exitCode"
+          }
+          if ($exitCode -ne 0) {
+            exit $exitCode
+          }
+
+      - name: Update PR loop status card & summary
+        if: always() && steps.run_local_sync.outcome != 'cancelled'
+        continue-on-error: true
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_PRS: ${{ github.event.inputs.prs }}
+          STEP_OUTCOME: ${{ steps.run_local_sync.outcome }}
+        run: |
+          if (-not (Test-Path -LiteralPath "scripts/ci/pr_status_card.py" -PathType Leaf)) { exit 0 }
+          $defaultRc = if ($env:STEP_OUTCOME -eq "failure") { "1" } else { "0" }
+          $rcVal = if ($env:LOCAL_SYNC_EXIT_CODE -and $env:LOCAL_SYNC_EXIT_CODE -match '^-?[0-9]+$') { $env:LOCAL_SYNC_EXIT_CODE } else { $defaultRc }
+          $cardArgs = @('-X', 'utf8', '-B', 'scripts/ci/pr_status_card.py', 'update', '--stage', 'local-sync', '--policy', '.autopilot/policy.json', '--exit-code', $rcVal, '--non-blocking')
+          if ($env:LOCAL_SYNC_RESULT_FILE -and (Test-Path -LiteralPath $env:LOCAL_SYNC_RESULT_FILE -PathType Leaf)) {
+            $cardArgs += @('--result-file', $env:LOCAL_SYNC_RESULT_FILE)
+          }
+          if ($env:INPUT_PRS -and $env:INPUT_PRS.Trim()) {
+            $cardArgs += @('--prs', $env:INPUT_PRS.Trim())
+          }
+          & python @cardArgs

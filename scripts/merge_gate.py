@@ -1,0 +1,724 @@
+#!/usr/bin/env python3
+"""确定性 PR 合入门禁检查器（Fail-Closed，纯 Python 标准库）。
+
+核对 4 项硬不变量，全部满足后方可在 --merge 模式下执行 Squash 合入：
+1. state == OPEN 且非 Draft，且 headRefOid 非空；
+2. mergeable == MERGEABLE 且 mergeStateStatus 非 DIRTY/CONFLICTING；
+3. 受信任审阅 Bot（如 `policy.review.bot_login`）在精确 headRefOid 上最新有效审阅为 APPROVED（非 CHANGES_REQUESTED）；
+4. statusCheckRollup 非空、全部检查均已完成并通过（COMPLETED + SUCCESS），且必过聚合作业 PR Gate (pr-gate)（工作流 PR Check）存在并通过。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path, PurePosixPath
+import subprocess
+import sys
+from typing import Any, Sequence
+
+DEFAULT_REPO = os.environ.get("GITHUB_REPOSITORY", "").strip()
+DEFAULT_REVIEWERS: frozenset[str] = frozenset({"pr-reviewer", "pr-reviewer[bot]"})
+DEFAULT_REQUIRED_CHECKS: tuple[str, ...] = ("PR Gate (pr-gate)",)
+DEFAULT_REQUIRED_WORKFLOW = "PR Check"
+_DOC_EXTENSIONS: tuple[str, ...] = (".md", ".markdown", ".txt", ".rst")
+_DOC_FORBIDDEN_PREFIXES: tuple[str, ...] = (".github/workflows/", "scripts/", "tools/", "tests/")
+BAD_MERGE_STATES: frozenset[str] = frozenset({"DIRTY", "CONFLICTING"})
+GH_PR_VIEW_FIELDS = "state,isDraft,headRefOid,mergeable,mergeStateStatus,reviews,statusCheckRollup"
+GH_PR_GUARDRAIL_FIELDS = "baseRefName,isCrossRepository,labels,changedFiles"
+
+
+def _norm_upper(val: Any) -> str:
+    return str(val or "").strip().upper()
+
+
+def _check_name(item: dict[str, Any]) -> str:
+    return str(item.get("name") or item.get("context") or "<unnamed-check>")
+
+
+def _merge_required_checks(required_checks: Sequence[str] | None) -> tuple[str, ...]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for raw in (*DEFAULT_REQUIRED_CHECKS, *(required_checks or ())):
+        name = str(raw).strip()
+        if name and name not in seen:
+            seen.add(name)
+            merged.append(name)
+    return tuple(merged)
+
+
+def _is_verified_check_run(item: dict[str, Any], required_workflow: str) -> bool:
+    if str(item.get("__typename") or "").strip() != "CheckRun":
+        return False
+    if not required_workflow:
+        return True
+    return str(item.get("workflowName") or "").strip() == required_workflow
+
+
+def _evaluate_checks(
+    rollup: Any,
+    required_checks: Sequence[str] = DEFAULT_REQUIRED_CHECKS,
+    required_workflow: str = DEFAULT_REQUIRED_WORKFLOW,
+) -> tuple[int, int, list[str]]:
+    if not isinstance(rollup, list) or len(rollup) == 0:
+        return 0, 0, ["statusCheckRollup is empty (fail-closed)"]
+
+    passed = 0
+    blockers: list[str] = []
+    req_list = _merge_required_checks(required_checks)
+    req_set = set(req_list)
+    passed_required: set[str] = set()
+
+    for item in rollup:
+        if not isinstance(item, dict):
+            blockers.append(f"invalid check entry: {item!r}")
+            continue
+        name = _check_name(item)
+        typename = str(item.get("__typename") or "")
+        is_status_context = typename == "StatusContext" or ("state" in item and "status" not in item and "conclusion" not in item)
+        if is_status_context:
+            st = _norm_upper(item.get("state"))
+            if st == "SUCCESS":
+                passed += 1
+            else:
+                blockers.append(f"check '{name}' state={st or 'UNKNOWN'} (expected SUCCESS)")
+        else:
+            st = _norm_upper(item.get("status"))
+            conc = _norm_upper(item.get("conclusion"))
+            if st == "COMPLETED" and conc == "SUCCESS":
+                passed += 1
+                if name in req_set and _is_verified_check_run(item, required_workflow):
+                    passed_required.add(name)
+            else:
+                blockers.append(
+                    f"check '{name}' status={st or 'UNKNOWN'} conclusion={conc or 'NONE'} "
+                    "(expected COMPLETED/SUCCESS)"
+                )
+
+    for req_name in req_list:
+        if req_name not in passed_required:
+            wf_hint = f" (workflow '{required_workflow}')" if required_workflow else ""
+            blockers.append(f"missing required CheckRun '{req_name}'{wf_hint} with COMPLETED/SUCCESS")
+
+    return len(rollup), passed, blockers
+
+
+def _evaluate_reviews(
+    reviews: Any,
+    head_oid: str,
+    required_reviewers: frozenset[str],
+) -> tuple[bool, list[str]]:
+    if not head_oid:
+        return False, ["missing headRefOid for review matching"]
+    if not isinstance(reviews, list) or len(reviews) == 0:
+        return False, [f"no reviews found for head {head_oid[:12]}"]
+
+    lower_reviewers = {r.lower() for r in required_reviewers}
+    decisive_for_head: list[tuple[str, int, str]] = []
+    for idx, rev in enumerate(reviews):
+        if not isinstance(rev, dict):
+            continue
+        author = rev.get("author") or {}
+        login = str(author.get("login") or "").strip().lower()
+        if login not in lower_reviewers:
+            continue
+        commit = rev.get("commit") or {}
+        commit_oid = str(commit.get("oid") or "").strip()
+        if commit_oid != head_oid:
+            continue
+        state = _norm_upper(rev.get("state"))
+        if state in {"APPROVED", "CHANGES_REQUESTED"}:
+            submitted_at = str(rev.get("submittedAt") or "")
+            decisive_for_head.append((submitted_at, idx, state))
+
+    reviewer_disp = next((r for r in sorted(required_reviewers) if r.endswith("[bot]")), next(iter(sorted(required_reviewers)), "reviewer[bot]"))
+    if not decisive_for_head:
+        return False, [f"missing APPROVED review from {reviewer_disp} for head {head_oid[:12]}"]
+
+    decisive_for_head.sort(key=lambda entry: (entry[0], entry[1]))
+    latest_state = decisive_for_head[-1][2]
+    if latest_state != "APPROVED":
+        return False, [
+            f"latest review from {reviewer_disp} for head {head_oid[:12]} is {latest_state} (expected APPROVED)"
+        ]
+    return True, []
+
+
+def evaluate_merge_gate(
+    pr_data: dict[str, Any],
+    *,
+    required_reviewers: frozenset[str] = DEFAULT_REVIEWERS,
+    required_checks: Sequence[str] = DEFAULT_REQUIRED_CHECKS,
+    required_workflow: str = DEFAULT_REQUIRED_WORKFLOW,
+    require_review: bool = True,
+) -> dict[str, Any]:
+    blockers: list[str] = []
+
+    state = _norm_upper(pr_data.get("state"))
+    is_draft = bool(pr_data.get("isDraft"))
+    head_oid = str(pr_data.get("headRefOid") or "").strip()
+    mergeable = _norm_upper(pr_data.get("mergeable"))
+    merge_state_status = _norm_upper(pr_data.get("mergeStateStatus"))
+
+    if state != "OPEN":
+        blockers.append(f"PR state is {state or 'UNKNOWN'} (expected OPEN)")
+    if is_draft:
+        blockers.append("PR is Draft")
+    if not head_oid:
+        blockers.append("missing headRefOid")
+
+    if mergeable != "MERGEABLE":
+        blockers.append(f"PR mergeable is {mergeable or 'UNKNOWN'} (expected MERGEABLE)")
+    if merge_state_status in BAD_MERGE_STATES:
+        blockers.append(f"PR mergeStateStatus is {merge_state_status}")
+
+    if require_review:
+        review_ok, review_blockers = _evaluate_reviews(pr_data.get("reviews"), head_oid, required_reviewers)
+        blockers.extend(review_blockers)
+    else:
+        review_ok = True
+
+    checks_total, checks_passed, check_blockers = _evaluate_checks(
+        pr_data.get("statusCheckRollup"),
+        required_checks=_merge_required_checks(required_checks),
+        required_workflow=required_workflow,
+    )
+    blockers.extend(check_blockers)
+
+    return {
+        "ok": len(blockers) == 0,
+        "head_ref_oid": head_oid,
+        "state": state,
+        "is_draft": is_draft,
+        "mergeable": mergeable,
+        "merge_state_status": merge_state_status,
+        "review_approved_for_head": review_ok,
+        "checks_total": checks_total,
+        "checks_passed": checks_passed,
+        "blockers": blockers,
+    }
+
+
+def fetch_pr_data(repo: str, pr_number: int) -> tuple[dict[str, Any] | None, str]:
+    cmd = ["gh", "pr", "view", str(pr_number), "-R", repo, "--json", GH_PR_VIEW_FIELDS]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except (FileNotFoundError, OSError) as exc:
+        return None, f"failed to invoke gh: {exc}"
+    if proc.returncode != 0:
+        return None, f"gh pr view failed (rc={proc.returncode}): {proc.stderr.strip()}"
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"invalid JSON from gh pr view: {exc}"
+    if not isinstance(data, dict):
+        return None, "unexpected non-object JSON from gh pr view"
+    return data, ""
+
+
+def execute_squash_merge(repo: str, pr_number: int, head_oid: str) -> tuple[bool, str]:
+    cmd = [
+        "gh",
+        "pr",
+        "merge",
+        str(pr_number),
+        "-R",
+        repo,
+        "--squash",
+        "--delete-branch",
+        "--match-head-commit",
+        head_oid,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except (FileNotFoundError, OSError) as exc:
+        return False, f"failed to invoke gh pr merge: {exc}"
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).strip()
+        return False, f"gh pr merge failed (rc={proc.returncode}): {msg}"
+    return True, (proc.stdout or "").strip()
+
+
+def _normalize_repo_rel_path(raw: Any) -> tuple[str, str]:
+    """Normalize a repo-relative POSIX path; return ('', error) on empty/unsafe paths."""
+    if not isinstance(raw, str):
+        return "", f"invalid non-string path: {raw!r}"
+    s = raw.strip().replace("\\", "/")
+    if not s:
+        return "", "empty file path"
+    if s.startswith("/") or (len(s) >= 2 and s[1] == ":"):
+        return "", f"unsafe absolute path: {raw!r}"
+    parts: list[str] = []
+    for seg in s.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            return "", f"unsafe path traversal: {raw!r}"
+        parts.append(seg)
+    if not parts:
+        return "", f"empty normalized path: {raw!r}"
+    return "/".join(parts), ""
+
+
+def is_test_file_path(rel_path: str) -> bool:
+    norm, err = _normalize_repo_rel_path(rel_path)
+    if err or not norm:
+        return False
+    name = PurePosixPath(norm).name.lower()
+    return (name.startswith("test_") or name.endswith("_test.py")) and name.endswith(".py")
+
+
+def is_doc_only_path(rel_path: str) -> bool:
+    norm, err = _normalize_repo_rel_path(rel_path)
+    if err or not norm:
+        return False
+    if any(norm.startswith(prefix) for prefix in _DOC_FORBIDDEN_PREFIXES):
+        return False
+    if norm == ".github/pull_request_template.md":
+        return True
+    lower = norm.lower()
+    if not lower.endswith(_DOC_EXTENSIONS):
+        return False
+    return norm.startswith("docs/") or ("/" not in norm and lower.endswith(".md"))
+
+
+def matches_protected_path(rel_path: str, protected_paths: Sequence[str]) -> str | None:
+    """Return matching protected path rule (case-insensitive POSIX) or None."""
+    norm, err = _normalize_repo_rel_path(rel_path)
+    if err:
+        return f"<invalid-path:{err}>"
+    low = norm.lower()
+    for rule_raw in protected_paths:
+        rule_str = str(rule_raw or "").strip().replace("\\", "/")
+        if not rule_str:
+            continue
+        is_prefix = rule_str.endswith("/")
+        rule_norm, rule_err = _normalize_repo_rel_path(rule_str.rstrip("/"))
+        if rule_err:
+            continue
+        rule_low = rule_norm.lower()
+        if is_prefix:
+            if low == rule_low or low.startswith(rule_low + "/"):
+                return rule_norm + "/"
+        else:
+            if low == rule_low:
+                return rule_norm
+    return None
+
+
+def load_policy(policy_path: Path) -> dict[str, Any]:
+    raw = json.loads(policy_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Policy file must contain a JSON object: {policy_path}")
+    return raw
+
+
+def _parse_paginated_json_arrays(raw_stdout: str) -> tuple[list[dict[str, Any]] | None, str]:
+    """Decode one or more concatenated JSON arrays from `gh api --paginate`."""
+    decoder = json.JSONDecoder()
+    text = raw_stdout.strip()
+    if not text:
+        return [], ""
+    idx = 0
+    length = len(text)
+    items: list[dict[str, Any]] = []
+    while idx < length:
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        try:
+            chunk, end_idx = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError as exc:
+            return None, f"invalid JSON from gh api --paginate: {exc}"
+        idx = end_idx
+        if isinstance(chunk, list):
+            for elem in chunk:
+                if not isinstance(elem, dict):
+                    return None, f"unexpected non-object PR file entry: {elem!r}"
+                items.append(elem)
+        else:
+            return None, f"expected JSON array page from gh api --paginate, got {type(chunk).__name__}"
+    return items, ""
+
+
+def fetch_pr_files(repo: str, pr_number: int) -> tuple[list[dict[str, Any]] | None, str]:
+    cmd = ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr_number}/files?per_page=100"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except (FileNotFoundError, OSError) as exc:
+        return None, f"failed to invoke gh api for PR files: {exc}"
+    if proc.returncode != 0:
+        return None, f"gh api PR files failed (rc={proc.returncode}): {proc.stderr.strip()}"
+    return _parse_paginated_json_arrays(proc.stdout)
+
+
+def fetch_pr_guardrail_meta(repo: str, pr_number: int) -> tuple[dict[str, Any] | None, str]:
+    cmd = ["gh", "pr", "view", str(pr_number), "-R", repo, "--json", GH_PR_GUARDRAIL_FIELDS]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+    except (FileNotFoundError, OSError) as exc:
+        return None, f"failed to invoke gh pr view (guardrail meta): {exc}"
+    if proc.returncode != 0:
+        return None, f"gh pr view (guardrail meta) failed (rc={proc.returncode}): {proc.stderr.strip()}"
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        return None, f"invalid JSON from gh pr view (guardrail meta): {exc}"
+    if not isinstance(data, dict):
+        return None, "unexpected non-object JSON from gh pr view (guardrail meta)"
+    return data, ""
+
+
+def _extract_label_names(raw_labels: Any) -> list[str]:
+    if not isinstance(raw_labels, list):
+        return []
+    names: list[str] = []
+    for entry in raw_labels:
+        if isinstance(entry, str) and entry.strip():
+            names.append(entry.strip())
+        elif isinstance(entry, dict):
+            nm = str(entry.get("name") or "").strip()
+            if nm:
+                names.append(nm)
+    return names
+
+
+def _is_non_negative_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def evaluate_auto_merge_guardrails(
+    pr_meta: dict[str, Any],
+    pr_files: Sequence[dict[str, Any]] | None,
+    policy: dict[str, Any],
+) -> dict[str, Any]:
+    """Evaluate unattended auto-merge blast-radius, label, fork, and protected-path rails (fail-closed)."""
+    blockers: list[str] = []
+    protected_hits: list[str] = []
+    label_hits: list[str] = []
+
+    gate_cfg = policy.get("merge_gate") if isinstance(policy, dict) else None
+    am_cfg = gate_cfg.get("auto_merge") if isinstance(gate_cfg, dict) else None
+    if not isinstance(am_cfg, dict):
+        return {
+            "ok": False,
+            "dry_run": False,
+            "escalation_label": "needs-human",
+            "changed_files_count": 0,
+            "prod_changed_lines": 0,
+            "protected_hits": [],
+            "label_hits": [],
+            "blockers": ["missing merge_gate.auto_merge policy section (fail-closed)"],
+        }
+
+    enabled = am_cfg.get("enabled")
+    dry_run = bool(am_cfg.get("dry_run", False))
+    escalation_label = str(am_cfg.get("escalation_label") or "needs-human").strip() or "needs-human"
+    if enabled is not True:
+        blockers.append("auto_merge is disabled in policy")
+
+    default_branch = str(policy.get("default_branch") or "main").strip() or "main"
+    base_ref = str(pr_meta.get("baseRefName") or "").strip()
+    if base_ref != default_branch:
+        blockers.append(f"PR baseRefName is {base_ref!r} (expected {default_branch!r})")
+
+    allow_fork = bool(am_cfg.get("allow_fork_prs", False))
+    is_cross = pr_meta.get("isCrossRepository")
+    if not isinstance(is_cross, bool):
+        blockers.append("missing boolean isCrossRepository metadata (fail-closed)")
+    elif is_cross and not allow_fork:
+        blockers.append("cross-repository fork PR is blocked from auto-merge")
+
+    raw_block_labels = am_cfg.get("block_labels")
+    if not isinstance(raw_block_labels, list):
+        blockers.append("invalid auto_merge.block_labels in policy (fail-closed)")
+        block_label_set: set[str] = set()
+    else:
+        block_label_set = {str(lbl).strip().lower() for lbl in raw_block_labels if str(lbl).strip()}
+
+    if not isinstance(pr_meta.get("labels"), list):
+        blockers.append("missing labels array in PR metadata (fail-closed)")
+    else:
+        for nm in _extract_label_names(pr_meta.get("labels")):
+            if nm.lower() in block_label_set:
+                label_hits.append(nm)
+        if label_hits:
+            blockers.append(f"blocked by label(s): {', '.join(sorted(set(label_hits)))}")
+
+    max_prod_lines = am_cfg.get("max_prod_changed_lines")
+    max_files = am_cfg.get("max_changed_files")
+    if not _is_non_negative_int(max_prod_lines):
+        blockers.append("invalid auto_merge.max_prod_changed_lines in policy (fail-closed)")
+        max_prod_lines = 0
+    if not _is_non_negative_int(max_files):
+        blockers.append("invalid auto_merge.max_changed_files in policy (fail-closed)")
+        max_files = 0
+
+    protected_paths = am_cfg.get("protected_paths")
+    if not isinstance(protected_paths, list) or len(protected_paths) == 0:
+        blockers.append("missing/empty auto_merge.protected_paths in policy (fail-closed)")
+        protected_paths = []
+
+    prod_lines = 0
+    files_count = 0
+    if not isinstance(pr_files, (list, tuple)) or len(pr_files) == 0:
+        blockers.append("PR changed file list is missing or empty (fail-closed)")
+    else:
+        files_count = len(pr_files)
+        reported_count = pr_meta.get("changedFiles")
+        if reported_count is not None:
+            if not _is_non_negative_int(reported_count):
+                blockers.append(f"invalid PR changedFiles count: {reported_count!r}")
+            elif reported_count > files_count:
+                blockers.append(
+                    f"truncated PR file list: fetched {files_count} of {reported_count} files (fail-closed)"
+                )
+
+        for entry in pr_files:
+            if not isinstance(entry, dict):
+                blockers.append(f"invalid PR file entry: {entry!r}")
+                continue
+            fname = entry.get("filename") if "filename" in entry else entry.get("path")
+            norm_name, name_err = _normalize_repo_rel_path(fname)
+            if name_err:
+                blockers.append(f"unsafe PR file path: {name_err}")
+                continue
+
+            endpoints = [norm_name]
+            prev_raw = entry.get("previous_filename")
+            if prev_raw:
+                prev_norm, prev_err = _normalize_repo_rel_path(prev_raw)
+                if prev_err:
+                    blockers.append(f"unsafe PR previous_filename: {prev_err}")
+                    continue
+                endpoints.append(prev_norm)
+
+            for ep in endpoints:
+                hit = matches_protected_path(ep, protected_paths)
+                if hit is not None:
+                    protected_hits.append(f"{ep} (rule: {hit})")
+
+            additions = entry.get("additions")
+            deletions = entry.get("deletions")
+            if not _is_non_negative_int(additions) or not _is_non_negative_int(deletions):
+                blockers.append(f"missing/invalid line counts for {norm_name} (fail-closed)")
+                continue
+
+            is_non_prod = all(is_test_file_path(ep) or is_doc_only_path(ep) for ep in endpoints)
+            if not is_non_prod:
+                prod_lines += additions + deletions
+
+        if protected_hits:
+            uniq_hits = sorted(set(protected_hits))
+            blockers.append(f"touches protected meta-path(s): {', '.join(uniq_hits)}")
+        if max_files and files_count > max_files:
+            blockers.append(f"changed files {files_count} exceeds auto-merge cap {max_files}")
+        if max_prod_lines and prod_lines > max_prod_lines:
+            blockers.append(f"non-test/doc changed lines {prod_lines} exceeds auto-merge cap {max_prod_lines}")
+
+    return {
+        "ok": len(blockers) == 0,
+        "dry_run": dry_run,
+        "escalation_label": escalation_label,
+        "changed_files_count": files_count,
+        "prod_changed_lines": prod_lines,
+        "protected_hits": sorted(set(protected_hits)),
+        "label_hits": sorted(set(label_hits)),
+        "blockers": blockers,
+    }
+
+
+def is_pure_release_pr(
+    pr_files: Sequence[dict[str, Any]] | None,
+    policy: dict[str, Any],
+    *,
+    reported_count: Any = None,
+) -> tuple[bool, str]:
+    """Return `(True, reason)` iff PR exclusively modifies `release.allowed_files` (with VERSION/CHANGELOG)."""
+    am_cfg = ((policy.get("merge_gate") or {}).get("auto_merge")) if isinstance(policy, dict) else None
+    if not isinstance(am_cfg, dict) or am_cfg.get("fast_track_release_pr") is not True:
+        return False, "fast_track_release_pr disabled"
+
+    rel_cfg = policy.get("release") if isinstance(policy, dict) else None
+    raw_allowed = rel_cfg.get("allowed_files") if isinstance(rel_cfg, dict) else None
+    if not isinstance(raw_allowed, list) or not raw_allowed:
+        return False, "release.allowed_files missing or empty"
+
+    allowed_set: set[str] = set()
+    for raw in raw_allowed:
+        norm, err = _normalize_repo_rel_path(raw)
+        if err:
+            return False, f"invalid release.allowed_files entry: {err}"
+        allowed_set.add(norm)
+
+    if not isinstance(pr_files, (list, tuple)) or len(pr_files) == 0:
+        return False, "empty PR file list"
+    if reported_count is not None:
+        if not _is_non_negative_int(reported_count) or reported_count > len(pr_files):
+            return False, "truncated or invalid PR changedFiles count"
+
+    touched: set[str] = set()
+    for entry in pr_files:
+        if not isinstance(entry, dict):
+            return False, "invalid PR file entry"
+        fname = entry.get("filename") if "filename" in entry else entry.get("path")
+        norm, err = _normalize_repo_rel_path(fname)
+        if err:
+            return False, f"unsafe file path: {err}"
+        endpoints = [norm]
+        prev_raw = entry.get("previous_filename")
+        if prev_raw:
+            prev_norm, prev_err = _normalize_repo_rel_path(prev_raw)
+            if prev_err:
+                return False, f"unsafe previous_filename: {prev_err}"
+            endpoints.append(prev_norm)
+        for ep in endpoints:
+            if ep not in allowed_set:
+                return False, f"non-release file touched: {ep}"
+            touched.add(ep)
+
+    if not (touched & {"VERSION", "CHANGELOG.md"}):
+        return False, "missing VERSION or CHANGELOG.md (standalone README edit requires review)"
+
+    return True, f"pure release PR ({', '.join(sorted(touched))})"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="确定性 PR 合入门禁检查器")
+    parser.add_argument("--repo", default=DEFAULT_REPO, help="GitHub 仓库 owner/name（默认取 GITHUB_REPOSITORY 或 policy.repository）")
+    parser.add_argument("--pr", type=int, required=True, help="PR 编号")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON 格式结果")
+    parser.add_argument("--merge", action="store_true", help="全部门禁通过后执行 Squash 合入并删分支")
+    parser.add_argument(
+        "--policy",
+        type=Path,
+        default=None,
+        help="可选：加载受信任 main 基线的 .autopilot/policy.json，额外强制执行无人值守自动合入护栏",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="演练模式：即使全部门禁通过且传了 --merge，也仅输出结果而不执行真实合入",
+    )
+    parser.add_argument(
+        "--required-check",
+        action="append",
+        dest="required_checks",
+        default=None,
+        help="追加必过检查项名称（可重复指定；始终保留默认 PR Gate (pr-gate)）",
+    )
+    args = parser.parse_args(argv)
+
+    pr_data, err = fetch_pr_data(args.repo, args.pr)
+    if pr_data is None:
+        result: dict[str, Any] = {"ok": False, "repo": args.repo, "pr": args.pr, "blockers": [err]}
+        if args.as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+        else:
+            print(f"[merge_gate] BLOCKED PR #{args.pr} ({args.repo}): {err}", file=sys.stderr, flush=True)
+        return 1
+
+    req_checks = _merge_required_checks(args.required_checks)
+    verdict = evaluate_merge_gate(pr_data, required_checks=req_checks)
+    verdict["repo"] = args.repo
+    verdict["pr"] = args.pr
+
+    effective_dry_run = bool(args.dry_run)
+    if args.policy is not None:
+        try:
+            policy = load_policy(args.policy)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            verdict["ok"] = False
+            verdict["blockers"].append(f"failed to load policy {args.policy}: {exc}")
+            policy = None
+        if policy is not None:
+            meta, meta_err = fetch_pr_guardrail_meta(args.repo, args.pr)
+            files, files_err = fetch_pr_files(args.repo, args.pr)
+            if meta is None or files is None:
+                verdict["ok"] = False
+                if meta_err:
+                    verdict["blockers"].append(meta_err)
+                if files_err:
+                    verdict["blockers"].append(files_err)
+            else:
+                guard = evaluate_auto_merge_guardrails(meta, files, policy)
+                verdict["guardrails"] = guard
+                effective_dry_run = effective_dry_run or bool(guard["dry_run"])
+                if not guard["ok"]:
+                    verdict["ok"] = False
+                    verdict["blockers"].extend(guard["blockers"])
+
+    if args.merge:
+        if verdict["ok"]:
+            if effective_dry_run:
+                verdict["merged"] = False
+                verdict["dry_run"] = True
+                verdict["would_merge"] = True
+            else:
+                merged, merge_msg = execute_squash_merge(args.repo, args.pr, str(verdict["head_ref_oid"]))
+                verdict["merged"] = merged
+                if merge_msg:
+                    verdict["merge_output"] = merge_msg
+                if not merged:
+                    verdict["ok"] = False
+                    verdict["blockers"].append(merge_msg)
+        else:
+            verdict["merged"] = False
+            if effective_dry_run:
+                verdict["dry_run"] = True
+                verdict["would_merge"] = False
+
+    if args.as_json:
+        print(json.dumps(verdict, ensure_ascii=False, indent=2), flush=True)
+    else:
+        if verdict["ok"]:
+            if verdict.get("dry_run") and verdict.get("would_merge"):
+                action = "DRY-RUN-READY"
+            elif verdict.get("merged"):
+                action = "MERGED"
+            else:
+                action = "READY"
+            print(
+                f"[merge_gate] {action} PR #{args.pr} head={verdict['head_ref_oid'][:12]} "
+                f"checks={verdict['checks_passed']}/{verdict['checks_total']}",
+                flush=True,
+            )
+        else:
+            print(f"[merge_gate] BLOCKED PR #{args.pr} ({args.repo}):", file=sys.stderr, flush=True)
+            for b in verdict["blockers"]:
+                print(f"  - {b}", file=sys.stderr, flush=True)
+
+    return 0 if verdict["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

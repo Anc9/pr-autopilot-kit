@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""Offline contract & behavioral unit tests for pr-autopilot-kit."""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_mod(name: str, rel_path: str):
+    path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {rel_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+GH_BOT = load_mod("kit_gh_bot", "scripts/gh_bot.py")
+MERGE_GATE = load_mod("kit_merge_gate", "scripts/merge_gate.py")
+PR_REV = load_mod("kit_pr_auto_review", "scripts/pr_auto_review.py")
+PR_AUTOFIX = load_mod("kit_pr_autofix", "scripts/_pr_autofix.py")
+STATUS_CARD = load_mod("kit_pr_status_card", "scripts/ci/pr_status_card.py")
+RELEASE_SYNC = load_mod("kit_release_sync", "scripts/release_sync.py")
+AUTO_REL = load_mod("kit_auto_release", "scripts/ci/auto_release_changelog.py")
+SYNC_LOCAL = load_mod("kit_sync_local", "scripts/sync_local.py")
+CLEANUP = load_mod("kit_cleanup_branches", "scripts/ci/cleanup_merged_branches.py")
+
+
+class AutopilotKitTests(unittest.TestCase):
+    def test_policy_and_templates_security_invariants(self) -> None:
+        for rel in (".autopilot/policy.json", "config/policy.example.json"):
+            pol = json.loads((REPO_ROOT / rel).read_text(encoding="utf-8"))
+            am = pol["merge_gate"]["auto_merge"]
+            self.assertFalse(am["allow_fork_prs"], rel)
+            self.assertTrue(pol["merge_gate"]["require_match_head_commit"], rel)
+            self.assertTrue(pol["merge_gate"]["require_exact_head_approval"], rel)
+            for req_prot in (
+                ".github/workflows/",
+                ".autopilot/policy.json",
+                "scripts/gh_bot.py",
+                "scripts/merge_gate.py",
+                "scripts/pr_auto_review.py",
+                "scripts/_pr_autofix.py",
+            ):
+                self.assertIn(req_prot, am["protected_paths"], f"{rel} missing {req_prot}")
+
+        # Policy example defaults to dry_run=True for safe first onboarding
+        ex_pol = json.loads((REPO_ROOT / "config/policy.example.json").read_text(encoding="utf-8"))
+        self.assertTrue(ex_pol["merge_gate"]["auto_merge"]["dry_run"])
+
+        # All workflow templates wire scripts/ci/pr_status_card.py and use pure LF
+        for wf_name in ("pr-check.yml", "pr-autopilot.yml", "release-sync.yml"):
+            raw = (REPO_ROOT / "templates/.github/workflows" / wf_name).read_bytes()
+            self.assertNotIn(b"\r\n", raw, wf_name)
+            self.assertIn("scripts/ci/pr_status_card.py", raw.decode("utf-8"), wf_name)
+
+        # gh_bot refuses in-repo config/keys & exposes no merge command
+        with self.assertRaises(ValueError):
+            GH_BOT.assert_outside_repo(REPO_ROOT / "config/gh-apps.config.example.json", repo_root=REPO_ROOT)
+        parser = GH_BOT.build_parser()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["merge"])
+
+    def test_merge_gate_guardrails_and_release_fast_track(self) -> None:
+        policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        sha = "a" * 40
+        reviewers = PR_REV._reviewer_logins(policy["review"]["bot_login"])
+        self.assertIn("pr-reviewer[bot]", reviewers)
+
+        # Exact-head approval + green PR Gate required
+        pr_base = {
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefOid": sha,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviews": [],
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "workflowName": "PR Check",
+                    "name": "PR Gate (pr-gate)",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                }
+            ],
+        }
+        g_missing = MERGE_GATE.evaluate_merge_gate(pr_base, required_reviewers=reviewers, require_review=True)
+        self.assertFalse(g_missing["ok"])
+        self.assertTrue(any("no reviews found" in b for b in g_missing["blockers"]))
+        pr_stale = {
+            **pr_base,
+            "reviews": [
+                {
+                    "author": {"login": "pr-reviewer[bot]"},
+                    "state": "APPROVED",
+                    "commit": {"oid": "0" * 40},
+                    "submittedAt": "2026-12-09T01:00:00Z",
+                }
+            ],
+        }
+        g_stale = MERGE_GATE.evaluate_merge_gate(pr_stale, required_reviewers=reviewers, require_review=True)
+        self.assertFalse(g_stale["ok"])
+        self.assertTrue(any("pr-reviewer[bot]" in b for b in g_stale["blockers"]))
+
+        pr_approved = {
+            **pr_base,
+            "reviews": [
+                {
+                    "author": {"login": "pr-reviewer[bot]"},
+                    "state": "APPROVED",
+                    "commit": {"oid": sha},
+                    "submittedAt": "2026-12-09T01:00:00Z",
+                }
+            ],
+        }
+        self.assertTrue(MERGE_GATE.evaluate_merge_gate(pr_approved, required_reviewers=reviewers, require_review=True)["ok"])
+
+        # Pure release PR fast-track skips AI review when strictly editing release.allowed_files
+        self.assertTrue(MERGE_GATE.evaluate_merge_gate(pr_base, required_reviewers=reviewers, require_review=False)["ok"])
+        self.assertTrue(
+            MERGE_GATE.is_pure_release_pr(
+                [{"filename": "VERSION"}, {"filename": "CHANGELOG.md"}, {"filename": "README.md"}],
+                policy,
+                reported_count=3,
+            )[0]
+        )
+        self.assertFalse(MERGE_GATE.is_pure_release_pr([{"filename": "README.md"}], policy, reported_count=1)[0])
+        self.assertFalse(
+            MERGE_GATE.is_pure_release_pr(
+                [{"filename": "VERSION"}, {"filename": "scripts/gh_bot.py"}], policy, reported_count=2
+            )[0]
+        )
+
+        # Guardrails block protected paths, fork PRs, hold labels; allow normal multi-file PRs
+        meta_ok = {"baseRefName": "main", "isCrossRepository": False, "labels": [], "changedFiles": 12}
+        normal_files = [{"filename": f"app/mod_{i}.py", "additions": 20, "deletions": 5} for i in range(12)]
+        self.assertTrue(MERGE_GATE.evaluate_auto_merge_guardrails(meta_ok, normal_files, policy)["ok"])
+        self.assertFalse(
+            MERGE_GATE.evaluate_auto_merge_guardrails(
+                {**meta_ok, "changedFiles": 1},
+                [{"filename": "scripts/_pr_autofix.py", "additions": 1, "deletions": 0}],
+                policy,
+            )["ok"]
+        )
+        self.assertFalse(MERGE_GATE.evaluate_auto_merge_guardrails({**meta_ok, "isCrossRepository": True}, normal_files, policy)["ok"])
+        self.assertFalse(
+            MERGE_GATE.evaluate_auto_merge_guardrails({**meta_ok, "labels": [{"name": "hold"}]}, normal_files, policy)["ok"]
+        )
+
+    def test_review_prompt_schema_and_markdown_use_configured_bot(self) -> None:
+        policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        policy["repository"] = "Acme/demo-svc"
+        policy["review"]["bot_login"] = "acme-reviewer[bot]"
+        prompt = PR_REV.build_review_prompt(
+            {"number": 42, "title": "feat(api): add endpoint", "headRefOid": "c" * 40, "baseRefName": "main"},
+            "1 file changed",
+            ["README.md"],
+            "+hello",
+            policy,
+        )
+        self.assertIn("acme-reviewer[bot]", prompt)
+        self.assertIn("Acme/demo-svc", prompt)
+        self.assertIn("`P1/P2` MUST NEVER block", prompt)
+
+        md = PR_REV.render_review_markdown(
+            {
+                "verdict": "REQUEST_CHANGES",
+                "summary": "发现 1 处 P0 崩溃风险",
+                "blocking_findings": [
+                    {
+                        "severity": "P0",
+                        "category": "runtime_crash",
+                        "path": "README.md",
+                        "line": 1,
+                        "title": "空输入崩溃",
+                        "evidence": "未判空",
+                        "repro_input": "''",
+                        "minimal_fix": "提前返回",
+                    }
+                ],
+                "advisory_notes": ["补充说明"],
+            },
+            head_sha="c" * 40,
+            model="gemini-4-carbon-medium",
+            effort="medium",
+            bot_login="acme-reviewer[bot]",
+        )
+        self.assertIn("`acme-reviewer[bot]`", md)
+        self.assertIn("阻塞项", md)
+
+        # P1 findings rejected when block_on_severities == ["P0"]
+        bad, errs = PR_REV.validate_review_payload(
+            {
+                "verdict": "REQUEST_CHANGES",
+                "summary": "s",
+                "blocking_findings": [
+                    {
+                        "severity": "P1",
+                        "category": "runtime_crash",
+                        "path": "README.md",
+                        "line": 1,
+                        "title": "t",
+                        "evidence": "e",
+                        "repro_input": "r",
+                        "minimal_fix": "m",
+                    }
+                ],
+                "advisory_notes": [],
+            },
+            repo_root=REPO_ROOT,
+            changed_files=["README.md"],
+            blocking_categories=policy["review"]["blocking_categories"],
+            block_severities=["P0"],
+        )
+        self.assertIsNone(bad)
+        self.assertTrue(errs)
+
+    def test_autofix_verify_command_timeout_and_external_drift_skip(self) -> None:
+        # 1) Parameterized verify_command replaces {python} token cleanly
+        cmd = PR_AUTOFIX.resolve_verify_command({"verify_command": ["{python}", "-m", "pytest", "-q"]})
+        self.assertEqual(cmd, [sys.executable, "-m", "pytest", "-q"])
+
+        # 2) _resolve_temp_dir honors existing RUNNER_TEMP
+        prev_rt = os.environ.get("RUNNER_TEMP")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                os.environ["RUNNER_TEMP"] = td
+                self.assertEqual(PR_AUTOFIX._resolve_temp_dir(), td)
+            os.environ["RUNNER_TEMP"] = str(REPO_ROOT / "__missing_runner_temp__")
+            self.assertIsNone(PR_AUTOFIX._resolve_temp_dir())
+        finally:
+            if prev_rt is None:
+                os.environ.pop("RUNNER_TEMP", None)
+            else:
+                os.environ["RUNNER_TEMP"] = prev_rt
+
+        # 3) _is_external_golden_drift_only positive & negative cases
+        drift_log = (
+            "| `integrity` | **PASS** | 2.0 | ok |\n"
+            "| `golden_drift_compare` | **FAIL** | 0.001 | detected 4 metric drift(s) |\n"
+        )
+        self.assertTrue(PR_AUTOFIX._is_external_golden_drift_only(drift_log))
+        self.assertFalse(PR_AUTOFIX._is_external_golden_drift_only(drift_log + "| `unit` | **FAIL** | 1.0 | err |\n"))
+        self.assertFalse(PR_AUTOFIX._is_external_golden_drift_only("... (truncated to last 24000 bytes) ...\n" + drift_log))
+
+        # 4) TimeoutExpired caught in fetch_failed_run_log, clone, and _invoke_autofix_safe
+        def _boom_timeout(cmd, **_kw):
+            raise subprocess.TimeoutExpired(cmd, 45)
+
+        txt, err = PR_AUTOFIX.fetch_failed_run_log("Acme/demo", 999, runner=_boom_timeout)
+        self.assertEqual(txt, "")
+        self.assertIn("timed out after 45s", err)
+
+        policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        sha = "d" * 40
+        pr_meta = {
+            "baseRefName": "main",
+            "headRefName": "fix/sample",
+            "headRefOid": sha,
+            "isCrossRepository": False,
+            "isDraft": False,
+            "labels": [],
+            "changedFiles": 1,
+            "title": "fix(core): sample",
+        }
+        pr_files = [{"filename": "app/main.py", "additions": 3, "deletions": 1}]
+
+        def _drift_runner(cmd, **_kw):
+            if "issues/10/comments" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            raise AssertionError(f"should not clone on external drift: {cmd}")
+
+        out_d, info_d = PR_AUTOFIX.attempt_bounded_autofix(
+            repo="Acme/demo",
+            pr_number=10,
+            pr_meta=pr_meta,
+            pr_files=pr_files,
+            head_sha=sha,
+            trigger="ci-failed",
+            failure_context=drift_log,
+            policy=policy,
+            repo_root=REPO_ROOT,
+            agy_bin="agy",
+            gh_bot_path=REPO_ROOT / "scripts/gh_bot.py",
+            dry_run=False,
+            runner=_drift_runner,
+        )
+        self.assertEqual((out_d, info_d["reason"]), ("escalate", "external-golden-drift"))
+
+        def _clone_to_runner(cmd, **_kw):
+            s = " ".join(cmd)
+            if "issues/10/comments" in s:
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if " fetch " in s:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if " rev-parse " in s:
+                return subprocess.CompletedProcess(cmd, 0, sha + "\n", "")
+            if " clone " in s:
+                raise subprocess.TimeoutExpired(cmd, PR_AUTOFIX.DEFAULT_GIT_CLONE_TIMEOUT_SEC)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        out_t, info_t = PR_AUTOFIX.attempt_bounded_autofix(
+            repo="Acme/demo",
+            pr_number=10,
+            pr_meta=pr_meta,
+            pr_files=pr_files,
+            head_sha=sha,
+            trigger="ci-failed",
+            failure_context="FAILED (failures=1)",
+            policy=policy,
+            repo_root=REPO_ROOT,
+            agy_bin="agy",
+            gh_bot_path=REPO_ROOT / "scripts/gh_bot.py",
+            dry_run=False,
+            runner=_clone_to_runner,
+        )
+        self.assertEqual((out_t, info_t["reason"]), ("escalate", "autofix-error"))
+        self.assertTrue(any("timed out after 240s" in b for b in info_t["blockers"]))
+
+        orig = PR_REV._pr_autofix.attempt_bounded_autofix
+        try:
+            PR_REV._pr_autofix.attempt_bounded_autofix = lambda **_kw: (_ for _ in ()).throw(
+                subprocess.TimeoutExpired(["git", "clone"], 90)
+            )
+            so, si = PR_REV._invoke_autofix_safe(repo="Acme/demo")
+            self.assertEqual((so, si["reason"]), ("escalate", "autofix-error"))
+        finally:
+            PR_REV._pr_autofix.attempt_bounded_autofix = orig
+
+    def test_status_card_sanitization_and_release_sync_readme_contract(self) -> None:
+        sha = "e" * 40
+        st = STATUS_CARD.make_initial_state(12, head_sha=sha)
+        bad_path = "E:" + "\\PrivateWork\\secret.py"
+        STATUS_CARD.apply_autopilot_end(
+            st,
+            {
+                "status": "needs-human",
+                "reason": 'x"]-->EVIL',
+                "pr": 12,
+                "head_sha": sha,
+                "blockers": [f"err | <script> at {bad_path}"],
+            },
+            run_url="javascript:alert(1)",
+        )
+        md = STATUS_CARD.render_card_markdown(st)
+        self.assertIn("<!-- pr-loop-card:v1:pr=12 -->", md)
+        self.assertIn("PR Autopilot 自动化闭环状态", md)
+        self.assertNotIn("javascript:", md)
+        self.assertNotIn("<script>", md)
+        self.assertNotIn(bad_path, md)
+        self.assertIn("[local-path]", md)
+        decoded = STATUS_CARD.decode_state(md, 12)
+        self.assertIsNotNone(decoded)
+        self.assertNotIn(bad_path, json.dumps(decoded, ensure_ascii=False))
+
+        # Verify README.md + VERSION + CHANGELOG.md in this repo satisfy release_sync parsers
+        ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertTrue(RELEASE_SYNC.SEMVER_STRICT_RE.match(ver))
+        readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        cl_info = RELEASE_SYNC.parse_changelog_structure((REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+        self.assertEqual(cl_info.top_version, ver)
+        badge_matches = list(RELEASE_SYNC.README_VERSION_BADGE_RE.finditer(readme_text))
+        self.assertEqual(len(badge_matches), 1)
+        self.assertEqual(badge_matches[0].group(1), ver)
+        parsed = RELEASE_SYNC.parse_pr_title("feat(kit): 新增通用参数化支持")
+        self.assertEqual(parsed.cc_type, "feat")
+        self.assertTrue(callable(AUTO_REL.run_auto_release))
+        self.assertTrue(callable(SYNC_LOCAL.sync_local_repo))
+        self.assertTrue(callable(CLEANUP.cleanup_local_merged_branches))
+
+    def test_out_of_tree_policy_and_verify_scripts_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ext_repo = Path(td) / "target_repo"
+            custom_pol = ext_repo / ".custom" / "policy.json"
+            custom_pol.parent.mkdir(parents=True)
+            custom_pol.write_text(
+                json.dumps({"release": {"verify_scripts": ["tools/check_a.py", "tests/check_b.py"]}}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                RELEASE_SYNC._resolve_mandatory_check_scripts(ext_repo, policy_path=custom_pol),
+                ("tools/check_a.py", "tests/check_b.py"),
+            )
+            prev = os.environ.get("AUTOPILOT_POLICY_PATH")
+            try:
+                os.environ["AUTOPILOT_POLICY_PATH"] = str(custom_pol)
+                self.assertEqual(
+                    RELEASE_SYNC._resolve_mandatory_check_scripts(ext_repo),
+                    ("tools/check_a.py", "tests/check_b.py"),
+                )
+            finally:
+                if prev is None:
+                    os.environ.pop("AUTOPILOT_POLICY_PATH", None)
+                else:
+                    os.environ["AUTOPILOT_POLICY_PATH"] = prev
+
+            # gh_bot refuses config stored inside an external --repo target
+            bad_cfg = ext_repo / "gh-apps.json"
+            bad_cfg.write_text("{}", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                GH_BOT.assert_outside_repo(bad_cfg, repo_root=ext_repo)
+
+
+if __name__ == "__main__":
+    unittest.main()

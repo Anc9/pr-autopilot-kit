@@ -1,0 +1,111 @@
+{
+  "schema_version": "autopilot-policy/1",
+  "repository": "YOUR_OWNER/YOUR_REPO",
+  "default_branch": "main",
+  "review": {
+    "bot_login": "your-reviewer[bot]",
+    "reviewer_role": "reviewer",
+    "engine": "agy",
+    "model": "gemini-4-carbon-medium",
+    "effort": "medium",
+    "max_auto_fix_rounds": 2,
+    "auto_fix": {
+      "enabled": true,
+      "engine": "agy",
+      "model": "gemini-4-neon-medium",
+      "effort": "medium",
+      "coder_role": "coder",
+      "coder_login": "your-coder[bot]",
+      "triggers": [
+        "p0-review",
+        "ci-failed"
+      ],
+      "timeout_sec": 480,
+      "run_verify": true,
+      "verify_command": [
+        "{python}",
+        "-m",
+        "pytest",
+        "-q"
+      ],
+      "verify_timeout_sec": 180,
+      "max_log_bytes": 24000,
+      "allow_protected_paths": false
+    },
+    "require_evidence": true,
+    "require_realistic_trigger": true,
+    "incremental_rereview": true,
+    "block_on_severities": [
+      "P0"
+    ],
+    "timeout_sec": 900,
+    "max_inline_diff_bytes": 60000,
+    "skip_draft": true,
+    "idempotent_by_head_sha": true,
+    "blocking_categories": [
+      "runtime_crash",
+      "logic_or_protocol_error",
+      "data_or_receipt_loss",
+      "isolation_or_safety_redline",
+      "ci_or_metadata_failure"
+    ],
+    "non_blocking_categories": [
+      "single_owner_toctou_race",
+      "style_doc_or_comment_nit",
+      "redundant_test_coverage_expansion"
+    ],
+    "out_of_scope_skills": []
+  },
+  "merge_gate": {
+    "require_exact_head_approval": true,
+    "require_all_checks_success": true,
+    "require_mergeable": true,
+    "merge_method": "squash",
+    "delete_branch": true,
+    "require_match_head_commit": true,
+    "auto_merge": {
+      "enabled": true,
+      "dry_run": true,
+      "fast_track_release_pr": true,
+      "executor": "github-actions-pr-autopilot",
+      "allow_fork_prs": false,
+      "max_prod_changed_lines": 0,
+      "max_changed_files": 0,
+      "block_labels": [
+        "hold",
+        "do-not-merge",
+        "wip"
+      ],
+      "escalation_label": "needs-human",
+      "protected_paths": [
+        ".github/workflows/",
+        ".autopilot/policy.json",
+        "scripts/gh_bot.py",
+        "scripts/merge_gate.py",
+        "scripts/pr_auto_review.py",
+        "scripts/_pr_autofix.py"
+      ]
+    }
+  },
+  "release": {
+    "strategy": "per-pr",
+    "auto_since_pr": 1,
+    "supported_strategies": [
+      "per-pr",
+      "batch",
+      "label-gated"
+    ],
+    "allowed_files": [
+      "VERSION",
+      "CHANGELOG.md",
+      "README.md"
+    ],
+    "verify_scripts": [],
+    "direct_push_exempt": true,
+    "forbid_force_push": true,
+    "local_sync_policy": "ff-only-safe",
+    "auto_cleanup_merged_branches": true
+  },
+  "layers": [],
+  "enforce_offline_stdlib_whitelist": false
+}

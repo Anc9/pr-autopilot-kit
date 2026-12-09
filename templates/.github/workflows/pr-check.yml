@@ -1,0 +1,82 @@
+name: PR Check
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-check-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  verify:
+    name: Project Verification & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout PR merge commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 将下方命令替换为目标仓库实际的单测 / Lint / 构建检查命令
+      - name: Run repository checks
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+        run: python3 -X utf8 -B tests/run_tests.py
+
+  pr-gate:
+    name: PR Gate (pr-gate)
+    needs: [verify]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted main for status card update
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Update PR loop status card & summary
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERIFY_RES: ${{ needs.verify.result }}
+        run: |
+          if [ ! -f scripts/ci/pr_status_card.py ]; then
+            exit 0
+          fi
+          python3 -X utf8 -B scripts/ci/pr_status_card.py update \
+            --stage pr-check \
+            --policy .autopilot/policy.json \
+            --linux-result "${VERIFY_RES}" \
+            --win-result "${VERIFY_RES}" \
+            --non-blocking
+
+      - name: Enforce required PR checks
+        env:
+          VERIFY_RES: ${{ needs.verify.result }}
+        run: |
+          echo "verify=${VERIFY_RES}"
+          if [ "${VERIFY_RES}" != "success" ]; then
+            echo "ERROR: PR Gate failed (verify=${VERIFY_RES})" >&2
+            exit 1
+          fi
+          echo "PR Gate passed."

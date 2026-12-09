@@ -1,0 +1,31 @@
+{
+  "schema": "gh-apps/1",
+  "owner": "YOUR_GITHUB_OWNER",
+  "repo": "YOUR_REPO_NAME",
+  "bots": {
+    "coder": {
+      "slug": "your-coder-app",
+      "login": "your-coder[bot]",
+      "role": "coder",
+      "app_id": 100001,
+      "installation_id": 200001,
+      "bot_user_id": 300001,
+      "private_key": "your-coder.pem",
+      "allow_push": true,
+      "allow_pr_create": true,
+      "allow_review": false
+    },
+    "reviewer": {
+      "slug": "your-reviewer-app",
+      "login": "your-reviewer[bot]",
+      "role": "reviewer",
+      "app_id": 100002,
+      "installation_id": 200002,
+      "bot_user_id": 300002,
+      "private_key": "your-reviewer.pem",
+      "allow_push": false,
+      "allow_pr_create": false,
+      "allow_review": true
+    }
+  }
+}

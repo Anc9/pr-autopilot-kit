@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+*.pem
+*.key
+gh-apps.config.json
+.env
+.env.*
+.DS_Store
+Thumbs.db

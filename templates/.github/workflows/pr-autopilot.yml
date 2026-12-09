@@ -1,0 +1,139 @@
+name: PR Autopilot
+
+on:
+  workflow_run:
+    workflows: ["PR Check"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number to review and evaluate"
+        required: true
+        type: string
+      dry_run:
+        description: "Check and review only; do not execute squash merge"
+        required: false
+        default: false
+        type: boolean
+      skip_review:
+        description: "Skip invoking AI review; evaluate merge gate only"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: pr-autopilot-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  autopilot:
+    name: PR Auto-Review, Bounded Auto-Fix & Merge Gate (self-hosted)
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'pull_request' }}
+    # 替换为目标仓库已注册的本机自托管 Runner 标签（须预装 gh、python、agy/codex 及外置 GitHub App 凭据）
+    runs-on: [self-hosted, Windows, X64]
+    timeout-minutes: 35
+    steps:
+      - name: Checkout trusted main baseline
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Mark PR loop status card running
+        continue-on-error: true
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PR: ${{ github.event.inputs.pr }}
+        run: |
+          if (-not (Test-Path -LiteralPath "scripts/ci/pr_status_card.py" -PathType Leaf)) { exit 0 }
+          $cardArgs = @("-X", "utf8", "-B", "scripts/ci/pr_status_card.py", "update", "--stage", "autopilot-start", "--policy", ".autopilot/policy.json", "--non-blocking")
+          if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_PR -and $env:INPUT_PR.Trim() -match '^[1-9][0-9]*$') {
+            $cardArgs += @("--pr", $env:INPUT_PR.Trim())
+          }
+          & python @cardArgs
+
+      - name: Run fail-closed PR autopilot
+        id: run_autopilot
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PR: ${{ github.event.inputs.pr }}
+          INPUT_DRY_RUN: ${{ github.event.inputs.dry_run }}
+          INPUT_SKIP_REVIEW: ${{ github.event.inputs.skip_review }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cliArgs = @("-X", "utf8", "-B", "scripts/pr_auto_review.py", "autopilot", "--policy", ".autopilot/policy.json", "--json")
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $prRaw = if ($env:INPUT_PR) { $env:INPUT_PR.Trim() } else { "" }
+            if ($prRaw -notmatch '^[1-9][0-9]*$') {
+              throw "Invalid PR number input: '$prRaw'"
+            }
+            $cliArgs += @("--pr", $prRaw)
+            if ($env:INPUT_DRY_RUN -and $env:INPUT_DRY_RUN.ToLowerInvariant() -eq "true") {
+              $cliArgs += "--dry-run"
+            }
+            if ($env:INPUT_SKIP_REVIEW -and $env:INPUT_SKIP_REVIEW.ToLowerInvariant() -eq "true") {
+              $cliArgs += "--skip-review"
+            }
+          } else {
+            if (-not $env:GITHUB_EVENT_PATH -or -not (Test-Path -LiteralPath $env:GITHUB_EVENT_PATH -PathType Leaf)) {
+              throw "GITHUB_EVENT_PATH is missing for workflow_run trigger"
+            }
+            $cliArgs += @("--event-path", $env:GITHUB_EVENT_PATH)
+          }
+
+          $resultFile = Join-Path $env:RUNNER_TEMP ("autopilot-result-" + [guid]::NewGuid().ToString("N") + ".json")
+          $prevEnc = [Console]::OutputEncoding
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+          try {
+            $outLines = & python @cliArgs
+            $exitCode = $LASTEXITCODE
+          } finally {
+            [Console]::OutputEncoding = $prevEnc
+          }
+          $outText = if ($null -ne $outLines) { (@($outLines) | ForEach-Object { "$_" }) -join "`n" } else { "" }
+          if ($outText) {
+            Write-Output $outText
+          }
+          [System.IO.File]::WriteAllText($resultFile, $outText, [System.Text.UTF8Encoding]::new($false))
+          if ($env:GITHUB_ENV) {
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "AUTOPILOT_RESULT_FILE=$resultFile"
+            Add-Content -LiteralPath $env:GITHUB_ENV -Value "AUTOPILOT_EXIT_CODE=$exitCode"
+          }
+          if ($exitCode -ne 0) {
+            throw "PR autopilot failed (exit=$exitCode)"
+          }
+
+      - name: Update PR loop status card & summary
+        if: always() && steps.run_autopilot.outcome != 'cancelled'
+        continue-on-error: true
+        shell: powershell
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PR: ${{ github.event.inputs.pr }}
+          STEP_OUTCOME: ${{ steps.run_autopilot.outcome }}
+        run: |
+          if (-not (Test-Path -LiteralPath "scripts/ci/pr_status_card.py" -PathType Leaf)) { exit 0 }
+          $defaultRc = if ($env:STEP_OUTCOME -eq "failure") { "1" } else { "0" }
+          $rcVal = if ($env:AUTOPILOT_EXIT_CODE -and $env:AUTOPILOT_EXIT_CODE -match '^-?[0-9]+$') { $env:AUTOPILOT_EXIT_CODE } else { $defaultRc }
+          $cardArgs = @("-X", "utf8", "-B", "scripts/ci/pr_status_card.py", "update", "--stage", "autopilot-end", "--policy", ".autopilot/policy.json", "--exit-code", $rcVal, "--non-blocking")
+          if ($env:AUTOPILOT_RESULT_FILE -and (Test-Path -LiteralPath $env:AUTOPILOT_RESULT_FILE -PathType Leaf)) {
+            $cardArgs += @("--result-file", $env:AUTOPILOT_RESULT_FILE)
+          }
+          if ($env:EVENT_NAME -eq "workflow_dispatch" -and $env:INPUT_PR -and $env:INPUT_PR.Trim() -match '^[1-9][0-9]*$') {
+            $cardArgs += @("--pr", $env:INPUT_PR.Trim())
+          }
+          & python @cardArgs
