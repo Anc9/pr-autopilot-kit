@@ -20,7 +20,7 @@
 </div>
 
 > [!IMPORTANT]
-> **核心安全原则**：除 `scripts/gh_bot.py` 签发 RS256 JWT 需要 `cryptography` 外，其余全部脚本为**纯 Python 标准库**。自动化门禁与审阅逻辑始终从**受信任的 `main` 基线**执行，`gh_bot.py` 刻意**不提供 `merge` 子命令**，未受信任的 PR 无法通过修改自身分支脚本或策略文件自降门禁。推荐采用**方案 B（SHA 锁定外置拉取）**以零引擎代码侵入的方式接入业务仓库。
+> **核心安全原则**：除 `scripts/gh_bot.py` 签发 RS256 JWT 优先使用 `cryptography`（缺失时自动回退至 `openssl` CLI）外，其余全部脚本为**纯 Python 标准库**。自动化门禁与审阅逻辑始终从**受信任的 `main` 基线**执行，`gh_bot.py` 刻意**不提供 `merge` 子命令**，未受信任的 PR 无法通过修改自身分支脚本或策略文件自降门禁。推荐采用**方案 B（SHA 锁定外置拉取）**以零引擎代码侵入的方式接入业务仓库。
 
 ## 闭环全景
 
@@ -170,9 +170,9 @@ python -X utf8 -B scripts/merge_gate.py --repo owner/repo --pr <PR号> --policy 
 python -X utf8 -B scripts/ci/pr_status_card.py update --stage pr-check --policy .autopilot/policy.json --pr <PR号>
 
 # 零写入预演 SemVer 发版计划（支持通过 AUTOPILOT_POLICY_PATH 指定自定义策略路径）
-python -X utf8 -B scripts/release_sync.py plan --repo-dir <repo>
+python -X utf8 -B scripts/release_sync.py plan --repo-dir <repo> --pr <PR号> --title "feat(demo): 新增能力"
 
-# 本地主仓安全快进与已合入分支/worktree 清理（默认可先加 --dry-run）
+# 本地主仓安全快进与已合入分支/worktree 清理（清理校验需提供 GITHUB_TOKEN；可先加 --dry-run）
 python -X utf8 -B scripts/sync_local.py --repo <repo> --json
 python -X utf8 -B scripts/ci/cleanup_merged_branches.py --policy .autopilot/policy.json --local-repo <repo> --dry-run
 ```

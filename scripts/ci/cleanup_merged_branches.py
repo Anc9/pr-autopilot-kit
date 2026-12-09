@@ -61,14 +61,8 @@ SCP_GITHUB_RE = re.compile(
 )
 PR_PAGE_SIZE = 100
 MAX_PR_PAGES = 3
-IN_PROGRESS_STATE_FILES: tuple[str, ...] = (
-    "MERGE_HEAD",
-    "REBASE_HEAD",
-    "CHERRY_PICK_HEAD",
-    "REVERT_HEAD",
-    "rebase-merge",
-    "rebase-apply",
-)
+IN_PROGRESS_STATE_FILES = sync_local.IN_PROGRESS_GIT_STATE_FILES
+_git_env = sync_local._git_env
 
 ApiRequester = Callable[[str, str, str], tuple[int, Any, str]]
 
@@ -82,13 +76,6 @@ class WorktreeEntry:
     detached: bool = False
     locked: bool = False
     prunable: bool = False
-
-
-def _git_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env.setdefault("LC_ALL", "C")
-    return env
 
 
 def _run_git(
@@ -424,21 +411,23 @@ def _resolve_git_common_dir(cwd: Path) -> str:
 
 
 def _has_in_progress_ops(cwd: Path) -> list[str]:
-    found: list[str] = []
-    for name in IN_PROGRESS_STATE_FILES:
-        proc = _run_git(["rev-parse", "--git-path", name], cwd=cwd)
-        if proc.returncode != 0:
-            found.append(f"check-failed:{name}")
-            continue
-        raw = proc.stdout.decode("utf-8", errors="replace").strip()
-        if not raw:
-            continue
-        p = Path(raw)
-        if not p.is_absolute():
-            p = cwd / p
-        if p.exists():
-            found.append(name)
-    return found
+    try:
+        return sync_local._detect_in_progress_ops(cwd, fail_closed=True)
+    except sync_local.SyncLocalError:
+        return ["check-failed:git-error"]
+
+
+def _format_sync_receipt(sync_receipt: dict[str, Any] | None) -> dict[str, Any] | None:
+    if sync_receipt is None:
+        return None
+    return {
+        "ok": bool(sync_receipt.get("ok")),
+        "sync_mode": sync_receipt.get("sync_mode"),
+        "local_version": sync_receipt.get("local_version"),
+        "local_head": (sync_receipt.get("local_head") or "")[:12],
+        "skipped": bool(sync_receipt.get("skipped", False)),
+        "message": sync_receipt.get("message") or sync_receipt.get("error") or "",
+    }
 
 
 def _collect_in_progress_op_branches(common_dir: Path) -> dict[str, str]:
@@ -563,7 +552,8 @@ def cleanup_local_merged_branches(
     cfg, cfg_err = _load_cleanup_policy(policy_path, repo_override=repo_override)
     if cfg_err or cfg is None:
         return 1, {"ok": False, "mode": "local", "status": "error", "reason": cfg_err}
-    if not cfg["enabled"]:
+    cleanup_enabled = bool(cfg["enabled"])
+    if not cleanup_enabled and not run_sync_local:
         return 0, {"ok": True, "mode": "local", "status": "skipped", "reason": "disabled-by-policy"}
 
     if not local_repo.exists():
@@ -619,7 +609,7 @@ def cleanup_local_merged_branches(
     event_pr = (event_data or {}).get("pull_request")
     if not isinstance(event_pr, dict):
         event_pr = None
-    if not token:
+    if cleanup_enabled and not token:
         return 1, {
             "ok": False,
             "mode": "local",
@@ -633,6 +623,19 @@ def cleanup_local_merged_branches(
         sync_receipt = sync_fn(str(repo_root), remote=remote, branch=default_branch)
         if not sync_receipt.get("ok"):
             warnings.append(f"sync_local warning: {sync_receipt.get('error') or sync_receipt.get('message')}")
+    if not cleanup_enabled:
+        return 0, {
+            "ok": True,
+            "mode": "local",
+            "status": "completed-with-warnings" if warnings else ("dry-run" if dry_run else "synced-only"),
+            "local_repo": str(repo_root),
+            "reason": "branch-cleanup-disabled-by-policy",
+            "sync_local": _format_sync_receipt(sync_receipt),
+            "removed": [],
+            "would_remove": [],
+            "skipped": [],
+            "warnings": warnings,
+        }
 
     wt_proc = _run_git(["worktree", "list", "--porcelain", "-z"], cwd=repo_root)
     if wt_proc.returncode != 0:
@@ -784,18 +787,7 @@ def cleanup_local_merged_branches(
         "mode": "local",
         "status": status,
         "local_repo": str(repo_root),
-        "sync_local": (
-            {
-                "ok": bool(sync_receipt.get("ok")),
-                "sync_mode": sync_receipt.get("sync_mode"),
-                "local_version": sync_receipt.get("local_version"),
-                "local_head": (sync_receipt.get("local_head") or "")[:12],
-                "skipped": bool(sync_receipt.get("skipped", False)),
-                "message": sync_receipt.get("message") or sync_receipt.get("error") or "",
-            }
-            if sync_receipt is not None
-            else None
-        ),
+        "sync_local": _format_sync_receipt(sync_receipt),
         "removed": removed,
         "would_remove": would_remove,
         "skipped": skipped,

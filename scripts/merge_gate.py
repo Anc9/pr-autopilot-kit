@@ -26,6 +26,10 @@ _DOC_FORBIDDEN_PREFIXES: tuple[str, ...] = (".github/workflows/", "scripts/", "t
 BAD_MERGE_STATES: frozenset[str] = frozenset({"DIRTY", "CONFLICTING"})
 GH_PR_VIEW_FIELDS = "state,isDraft,headRefOid,mergeable,mergeStateStatus,reviews,statusCheckRollup"
 GH_PR_GUARDRAIL_FIELDS = "baseRefName,isCrossRepository,labels,changedFiles"
+GH_PR_GUARDRAIL_KEYS: tuple[str, ...] = ("baseRefName", "isCrossRepository", "labels", "changedFiles")
+GH_PR_FULL_FIELDS = f"{GH_PR_VIEW_FIELDS},{GH_PR_GUARDRAIL_FIELDS}"
+DEFAULT_GH_TIMEOUT_SEC = 30
+DEFAULT_MERGE_TIMEOUT_SEC = 60
 
 
 def reviewer_logins_for(bot_login: str) -> frozenset[str]:
@@ -209,28 +213,48 @@ def evaluate_merge_gate(
     }
 
 
-def fetch_pr_data(repo: str, pr_number: int) -> tuple[dict[str, Any] | None, str]:
-    cmd = ["gh", "pr", "view", str(pr_number), "-R", repo, "--json", GH_PR_VIEW_FIELDS]
+def _run_gh_json(
+    cmd: Sequence[str],
+    label: str,
+    *,
+    paginated: bool = False,
+    timeout: int = DEFAULT_GH_TIMEOUT_SEC,
+) -> tuple[Any | None, str]:
     try:
         proc = subprocess.run(
-            cmd,
+            list(cmd),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=timeout,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        return None, f"{label} timed out after {timeout}s"
     except (FileNotFoundError, OSError) as exc:
-        return None, f"failed to invoke gh: {exc}"
+        return None, f"failed to invoke {label}: {exc}"
     if proc.returncode != 0:
-        return None, f"gh pr view failed (rc={proc.returncode}): {proc.stderr.strip()}"
+        return None, f"{label} failed (rc={proc.returncode}): {proc.stderr.strip()}"
+    if paginated:
+        return _parse_paginated_json_arrays(proc.stdout)
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        return None, f"invalid JSON from gh pr view: {exc}"
+        return None, f"invalid JSON from {label}: {exc}"
     if not isinstance(data, dict):
-        return None, "unexpected non-object JSON from gh pr view"
+        return None, f"unexpected non-object JSON from {label}"
     return data, ""
+
+
+def has_guardrail_fields(pr_data: dict[str, Any] | None) -> bool:
+    return isinstance(pr_data, dict) and all(k in pr_data for k in GH_PR_GUARDRAIL_KEYS)
+
+
+def fetch_pr_data(repo: str, pr_number: int) -> tuple[dict[str, Any] | None, str]:
+    """Fetch PR merge-gate & guardrail metadata in a single `gh pr view` GraphQL call."""
+    cmd = ["gh", "pr", "view", str(pr_number), "-R", repo, "--json", GH_PR_FULL_FIELDS]
+    return _run_gh_json(cmd, "gh pr view")
 
 
 def execute_squash_merge(repo: str, pr_number: int, head_oid: str) -> tuple[bool, str]:
@@ -253,8 +277,11 @@ def execute_squash_merge(repo: str, pr_number: int, head_oid: str) -> tuple[bool
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=DEFAULT_MERGE_TIMEOUT_SEC,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        return False, f"gh pr merge timed out after {DEFAULT_MERGE_TIMEOUT_SEC}s"
     except (FileNotFoundError, OSError) as exc:
         return False, f"failed to invoke gh pr merge: {exc}"
     if proc.returncode != 0:
@@ -368,44 +395,12 @@ def _parse_paginated_json_arrays(raw_stdout: str) -> tuple[list[dict[str, Any]] 
 
 def fetch_pr_files(repo: str, pr_number: int) -> tuple[list[dict[str, Any]] | None, str]:
     cmd = ["gh", "api", "--paginate", f"repos/{repo}/pulls/{pr_number}/files?per_page=100"]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except (FileNotFoundError, OSError) as exc:
-        return None, f"failed to invoke gh api for PR files: {exc}"
-    if proc.returncode != 0:
-        return None, f"gh api PR files failed (rc={proc.returncode}): {proc.stderr.strip()}"
-    return _parse_paginated_json_arrays(proc.stdout)
+    return _run_gh_json(cmd, "gh api PR files", paginated=True)
 
 
 def fetch_pr_guardrail_meta(repo: str, pr_number: int) -> tuple[dict[str, Any] | None, str]:
     cmd = ["gh", "pr", "view", str(pr_number), "-R", repo, "--json", GH_PR_GUARDRAIL_FIELDS]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-    except (FileNotFoundError, OSError) as exc:
-        return None, f"failed to invoke gh pr view (guardrail meta): {exc}"
-    if proc.returncode != 0:
-        return None, f"gh pr view (guardrail meta) failed (rc={proc.returncode}): {proc.stderr.strip()}"
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        return None, f"invalid JSON from gh pr view (guardrail meta): {exc}"
-    if not isinstance(data, dict):
-        return None, "unexpected non-object JSON from gh pr view (guardrail meta)"
-    return data, ""
+    return _run_gh_json(cmd, "gh pr view (guardrail meta)")
 
 
 def _extract_label_names(raw_labels: Any) -> list[str]:
@@ -648,28 +643,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    def _emit_early_block(target_repo: str, err_msg: str) -> int:
+        res = {"ok": False, "repo": target_repo, "pr": args.pr, "blockers": [err_msg]}
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+        else:
+            suffix = f" ({target_repo})" if target_repo else ""
+            print(f"[merge_gate] BLOCKED PR #{args.pr}{suffix}: {err_msg}", file=sys.stderr, flush=True)
+        return 1
+
     policy: dict[str, Any] | None = None
     if args.policy is not None:
         try:
             policy = load_policy(args.policy)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
-            err_msg = f"failed to load policy {args.policy}: {exc}"
-            result: dict[str, Any] = {"ok": False, "repo": args.repo, "pr": args.pr, "blockers": [err_msg]}
-            if args.as_json:
-                print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
-            else:
-                print(f"[merge_gate] BLOCKED PR #{args.pr} ({args.repo}): {err_msg}", file=sys.stderr, flush=True)
-            return 1
+            return _emit_early_block(args.repo, f"failed to load policy {args.policy}: {exc}")
 
     repo = (args.repo or (str(policy.get("repository") or "") if policy is not None else "")).strip()
     if not repo:
-        err_msg = "missing repository (--repo, GITHUB_REPOSITORY, or policy.repository)"
-        result = {"ok": False, "repo": "", "pr": args.pr, "blockers": [err_msg]}
-        if args.as_json:
-            print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
-        else:
-            print(f"[merge_gate] BLOCKED PR #{args.pr}: {err_msg}", file=sys.stderr, flush=True)
-        return 1
+        return _emit_early_block("", "missing repository (--repo, GITHUB_REPOSITORY, or policy.repository)")
 
     required_reviewers = DEFAULT_REVIEWERS
     if policy is not None:
@@ -679,12 +671,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     pr_data, err = fetch_pr_data(repo, args.pr)
     if pr_data is None:
-        result = {"ok": False, "repo": repo, "pr": args.pr, "blockers": [err]}
-        if args.as_json:
-            print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
-        else:
-            print(f"[merge_gate] BLOCKED PR #{args.pr} ({repo}): {err}", file=sys.stderr, flush=True)
-        return 1
+        return _emit_early_block(repo, err)
 
     req_checks = _merge_required_checks(args.required_checks)
     verdict = evaluate_merge_gate(
@@ -697,7 +684,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     effective_dry_run = bool(args.dry_run)
     if policy is not None:
-        meta, meta_err = fetch_pr_guardrail_meta(repo, args.pr)
+        if has_guardrail_fields(pr_data):
+            meta, meta_err = pr_data, ""
+        else:
+            meta, meta_err = fetch_pr_guardrail_meta(repo, args.pr)
         files, files_err = fetch_pr_files(repo, args.pr)
         if meta is None or files is None:
             verdict["ok"] = False

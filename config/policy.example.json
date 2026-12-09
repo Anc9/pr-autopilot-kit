@@ -83,7 +83,10 @@
         "scripts/gh_bot.py",
         "scripts/merge_gate.py",
         "scripts/pr_auto_review.py",
-        "scripts/_pr_autofix.py"
+        "scripts/_pr_autofix.py",
+        "scripts/release_sync.py",
+        "scripts/sync_local.py",
+        "scripts/ci/"
       ]
     }
   },

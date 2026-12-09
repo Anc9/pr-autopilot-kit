@@ -97,9 +97,12 @@ def _run_git_bytes(
             cmd,
             cwd=str(cwd),
             capture_output=True,
+            timeout=120,
             check=False,
             env=_git_env(),
         )
+    except subprocess.TimeoutExpired as exc:
+        raise SyncLocalError(f"git 命令执行超时 ({exc.timeout}s): {' '.join(cmd)}") from exc
     except OSError as exc:
         raise SyncLocalError(f"无法执行 git 命令 {' '.join(cmd)}: {exc}") from exc
     if check and proc.returncode != 0:
@@ -188,21 +191,14 @@ def _read_local_version(repo_root: Path) -> str:
         return ""
 
 
-def _detect_in_progress_ops(repo_root: Path) -> list[str]:
-    found: list[str] = []
-    for name in IN_PROGRESS_GIT_STATE_FILES:
-        proc = _run_git_text(["rev-parse", "--git-path", name], cwd=repo_root, check=False)
-        if proc.returncode != 0:
-            continue
-        raw_path = proc.stdout.strip()
-        if not raw_path:
-            continue
-        p = Path(raw_path)
-        if not p.is_absolute():
-            p = repo_root / p
-        if p.exists():
-            found.append(name)
-    return found
+def _detect_in_progress_ops(repo_root: Path, *, fail_closed: bool = False) -> list[str]:
+    proc = _run_git_text(["rev-parse", "--git-dir"], cwd=repo_root, check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return ["check-failed:git-dir"] if fail_closed else []
+    git_dir = Path(proc.stdout.strip())
+    if not git_dir.is_absolute():
+        git_dir = repo_root / git_dir
+    return [name for name in IN_PROGRESS_GIT_STATE_FILES if (git_dir / name).exists()]
 
 
 def _rev_parse_optional(repo_root: Path, ref: str) -> str:
@@ -320,14 +316,14 @@ def sync_local_repo(
     except SyncLocalError as exc:
         return _error_receipt(repo=str(repo_root), remote=clean_remote, target_branch=str(branch), error=str(exc))
 
+    def _fail(error: str, **extra: Any) -> dict[str, Any]:
+        return _error_receipt(repo=str(repo_root), remote=clean_remote, target_branch=clean_branch, error=error, **extra)
+
     remote_check = _run_git_text(["remote", "get-url", "--", clean_remote], cwd=repo_root, check=False)
     if remote_check.returncode != 0:
         detail = remote_check.stderr.strip() or f"远端 {clean_remote!r} 不存在"
-        return _error_receipt(
-            repo=str(repo_root),
-            remote=clean_remote,
-            target_branch=clean_branch,
-            error=f"远端校验失败 ({clean_remote}): {detail}",
+        return _fail(
+            f"远端校验失败 ({clean_remote}): {detail}",
             local_head=_rev_parse_optional(repo_root, "HEAD"),
             local_main_head=_rev_parse_optional(repo_root, f"refs/heads/{clean_branch}"),
             local_version=_read_local_version(repo_root),
@@ -337,11 +333,8 @@ def sync_local_repo(
     fetch_proc = _run_git_text(["fetch", clean_remote, "--tags", "--prune"], cwd=repo_root, check=False)
     if fetch_proc.returncode != 0:
         detail = fetch_proc.stderr.strip() or fetch_proc.stdout.strip() or f"exit={fetch_proc.returncode}"
-        return _error_receipt(
-            repo=str(repo_root),
-            remote=clean_remote,
-            target_branch=clean_branch,
-            error=f"git fetch {clean_remote} --tags --prune 失败: {detail}",
+        return _fail(
+            f"git fetch {clean_remote} --tags --prune 失败: {detail}",
             local_head=_rev_parse_optional(repo_root, "HEAD"),
             local_main_head=_rev_parse_optional(repo_root, f"refs/heads/{clean_branch}"),
             local_version=_read_local_version(repo_root),
@@ -350,11 +343,8 @@ def sync_local_repo(
     remote_ref = f"refs/remotes/{clean_remote}/{clean_branch}"
     remote_main_head = _rev_parse_optional(repo_root, remote_ref)
     if not remote_main_head:
-        return _error_receipt(
-            repo=str(repo_root),
-            remote=clean_remote,
-            target_branch=clean_branch,
-            error=f"远端 {clean_remote} 缺少分支引用 {remote_ref}",
+        return _fail(
+            f"远端 {clean_remote} 缺少分支引用 {remote_ref}",
             tags_fetched=True,
             local_head=_rev_parse_optional(repo_root, "HEAD"),
             local_main_head=_rev_parse_optional(repo_root, f"refs/heads/{clean_branch}"),
@@ -364,11 +354,8 @@ def sync_local_repo(
     # 2. 检查当前分支、工作区脏状态与进行中操作
     branch_proc = _run_git_text(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_root, check=False)
     if branch_proc.returncode != 0:
-        return _error_receipt(
-            repo=str(repo_root),
-            remote=clean_remote,
-            target_branch=clean_branch,
-            error=f"无法读取当前分支 (HEAD): {branch_proc.stderr.strip()}",
+        return _fail(
+            f"无法读取当前分支 (HEAD): {branch_proc.stderr.strip()}",
             tags_fetched=True,
             remote_main_head=remote_main_head,
             local_version=_read_local_version(repo_root),
@@ -378,11 +365,8 @@ def sync_local_repo(
 
     status_proc = _run_git_bytes(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=repo_root, check=False)
     if status_proc.returncode != 0:
-        return _error_receipt(
-            repo=str(repo_root),
-            remote=clean_remote,
-            target_branch=clean_branch,
-            error=f"git status 失败: {status_proc.stderr.decode('utf-8', errors='replace').strip()}",
+        return _fail(
+            f"git status 失败: {status_proc.stderr.decode('utf-8', errors='replace').strip()}",
             branch=cur_branch,
             detached=detached,
             tags_fetched=True,
@@ -392,11 +376,8 @@ def sync_local_repo(
     try:
         dirty_entries = parse_porcelain_z(status_proc.stdout)
     except SyncLocalError as exc:
-        return _error_receipt(
-            repo=str(repo_root),
-            remote=clean_remote,
-            target_branch=clean_branch,
-            error=str(exc),
+        return _fail(
+            str(exc),
             branch=cur_branch,
             detached=detached,
             tags_fetched=True,
@@ -408,14 +389,36 @@ def sync_local_repo(
     local_head_before = _rev_parse_optional(repo_root, "HEAD")
     local_main_before = _rev_parse_optional(repo_root, f"refs/heads/{clean_branch}")
 
+    def _ok_receipt(sync_mode: str, message: str, *, skipped: bool = False, main_ref_diverged: bool = False, main_ref_updated: bool = False, local_head: str = "", local_main_head: str = "") -> dict[str, Any]:
+        return {
+            "schema": SCHEMA_VERSION,
+            "ok": True,
+            "repo": str(repo_root),
+            "remote": clean_remote,
+            "target_branch": clean_branch,
+            "branch": cur_branch,
+            "detached": detached,
+            "dirty_count": dirty_count,
+            "in_progress_ops": in_progress_ops,
+            "sync_mode": sync_mode,
+            "skipped": skipped,
+            "main_ref_diverged": main_ref_diverged,
+            "main_ref_updated": main_ref_updated,
+            "tags_fetched": True,
+            "local_head": local_head,
+            "local_main_head": local_main_head,
+            "remote_main_head": remote_main_head,
+            "local_version": _read_local_version(repo_root),
+            "message": message,
+            "error": "",
+        }
+
     # 3. 严格三分支非破坏性同步策略
     try:
         # 情况 1 & 情况 3：当前正处于目标分支（默认 main）
         if not detached and cur_branch == clean_branch:
             if dirty_count > 0 or in_progress_ops:
-                diverged = False
-                if local_head_before:
-                    diverged = not _is_ancestor(repo_root, local_head_before, remote_main_head)
+                diverged = bool(local_head_before) and not _is_ancestor(repo_root, local_head_before, remote_main_head)
                 reason_parts: list[str] = []
                 if dirty_count > 0:
                     reason_parts.append(f"{dirty_count} 处未提交改动")
@@ -425,44 +428,22 @@ def sync_local_repo(
                     f"当前位于 {clean_branch} 且工作区存在{'与'.join(reason_parts)}，"
                     "已跳过拉取以保护在途改动（仅拉取远端引用与 Tag）"
                 )
-                return {
-                    "schema": SCHEMA_VERSION,
-                    "ok": True,
-                    "repo": str(repo_root),
-                    "remote": clean_remote,
-                    "target_branch": clean_branch,
-                    "branch": cur_branch,
-                    "detached": False,
-                    "dirty_count": dirty_count,
-                    "in_progress_ops": in_progress_ops,
-                    "sync_mode": "skipped-dirty-main",
-                    "skipped": True,
-                    "main_ref_diverged": diverged,
-                    "main_ref_updated": False,
-                    "tags_fetched": True,
-                    "local_head": local_head_before,
-                    "local_main_head": local_main_before,
-                    "remote_main_head": remote_main_head,
-                    "local_version": _read_local_version(repo_root),
-                    "message": msg,
-                    "error": "",
-                }
+                return _ok_receipt(
+                    "skipped-dirty-main",
+                    msg,
+                    skipped=True,
+                    main_ref_diverged=diverged,
+                    local_head=local_head_before,
+                    local_main_head=local_main_before,
+                )
 
             # 情况 1：在 main 且工作区完全干净 -> 校验 fast-forward 后执行 git pull --ff-only
             if not local_head_before or not _is_ancestor(repo_root, local_head_before, remote_main_head):
-                err = (
+                return _fail(
                     f"本地 {clean_branch} ({local_head_before[:12] if local_head_before else '<无>'}) "
                     f"与 {clean_remote}/{clean_branch} ({remote_main_head[:12]}) 已分叉或含未推送提交；"
-                    "拒绝非快进合并（fail-closed，工作区保持不动）"
-                )
-                return _error_receipt(
-                    repo=str(repo_root),
-                    remote=clean_remote,
-                    target_branch=clean_branch,
-                    error=err,
+                    "拒绝非快进合并（fail-closed，工作区保持不动）",
                     branch=cur_branch,
-                    detached=False,
-                    dirty_count=0,
                     sync_mode="ff-only-pull",
                     main_ref_diverged=True,
                     tags_fetched=True,
@@ -472,23 +453,14 @@ def sync_local_repo(
                     local_version=_read_local_version(repo_root),
                 )
 
-            pull_proc = _run_git_text(
-                ["pull", "--ff-only", clean_remote, clean_branch],
-                cwd=repo_root,
-                check=False,
-            )
+            pull_proc = _run_git_text(["pull", "--ff-only", clean_remote, clean_branch], cwd=repo_root, check=False)
             local_head_after = _rev_parse_optional(repo_root, "HEAD")
             local_main_after = _rev_parse_optional(repo_root, f"refs/heads/{clean_branch}")
             if pull_proc.returncode != 0:
                 detail = pull_proc.stderr.strip() or pull_proc.stdout.strip() or f"exit={pull_proc.returncode}"
-                return _error_receipt(
-                    repo=str(repo_root),
-                    remote=clean_remote,
-                    target_branch=clean_branch,
-                    error=f"git pull --ff-only {clean_remote} {clean_branch} 失败: {detail}",
+                return _fail(
+                    f"git pull --ff-only {clean_remote} {clean_branch} 失败: {detail}",
                     branch=cur_branch,
-                    detached=False,
-                    dirty_count=0,
                     sync_mode="ff-only-pull",
                     main_ref_diverged=True,
                     tags_fetched=True,
@@ -504,45 +476,23 @@ def sync_local_repo(
                 if updated
                 else f"本地 {clean_branch} 已是最新 ({local_head_after[:12]})"
             )
-            return {
-                "schema": SCHEMA_VERSION,
-                "ok": True,
-                "repo": str(repo_root),
-                "remote": clean_remote,
-                "target_branch": clean_branch,
-                "branch": cur_branch,
-                "detached": False,
-                "dirty_count": 0,
-                "in_progress_ops": [],
-                "sync_mode": "ff-only-pull",
-                "skipped": False,
-                "main_ref_diverged": False,
-                "main_ref_updated": updated,
-                "tags_fetched": True,
-                "local_head": local_head_after,
-                "local_main_head": local_main_after,
-                "remote_main_head": remote_main_head,
-                "local_version": _read_local_version(repo_root),
-                "message": msg,
-                "error": "",
-            }
+            return _ok_receipt(
+                "ff-only-pull",
+                msg,
+                main_ref_updated=updated,
+                local_head=local_head_after,
+                local_main_head=local_main_after,
+            )
 
         # 情况 2：当前位于其他分支或 detached HEAD -> 绝不切分支、不动工作区，仅快进本地 main 引用
-        mode_suffix = "detached" if detached else cur_branch
-        sync_mode = f"ref-only-on-{mode_suffix}"
+        sync_mode = f"ref-only-on-{'detached' if detached else cur_branch}"
 
         if local_main_before:
             if not _is_ancestor(repo_root, local_main_before, remote_main_head):
-                err = (
+                return _fail(
                     f"当前位于 {cur_branch}（工作区未动），本地 {clean_branch} ({local_main_before[:12]}) "
                     f"与 {clean_remote}/{clean_branch} ({remote_main_head[:12]}) 已分叉或含未推送提交；"
-                    "已跳过本地分支引用更新（fail-closed）"
-                )
-                return _error_receipt(
-                    repo=str(repo_root),
-                    remote=clean_remote,
-                    target_branch=clean_branch,
-                    error=err,
+                    "已跳过本地分支引用更新（fail-closed）",
                     branch=cur_branch,
                     detached=detached,
                     dirty_count=dirty_count,
@@ -555,30 +505,12 @@ def sync_local_repo(
                     local_version=_read_local_version(repo_root),
                 )
             if local_main_before == remote_main_head:
-                return {
-                    "schema": SCHEMA_VERSION,
-                    "ok": True,
-                    "repo": str(repo_root),
-                    "remote": clean_remote,
-                    "target_branch": clean_branch,
-                    "branch": cur_branch,
-                    "detached": detached,
-                    "dirty_count": dirty_count,
-                    "in_progress_ops": in_progress_ops,
-                    "sync_mode": sync_mode,
-                    "skipped": False,
-                    "main_ref_diverged": False,
-                    "main_ref_updated": False,
-                    "tags_fetched": True,
-                    "local_head": local_head_before,
-                    "local_main_head": local_main_before,
-                    "remote_main_head": remote_main_head,
-                    "local_version": _read_local_version(repo_root),
-                    "message": (
-                        f"当前位于 {cur_branch}（工作区未动），本地 {clean_branch} 引用已是最新 ({local_main_before[:12]})"
-                    ),
-                    "error": "",
-                }
+                return _ok_receipt(
+                    sync_mode,
+                    f"当前位于 {cur_branch}（工作区未动），本地 {clean_branch} 引用已是最新 ({local_main_before[:12]})",
+                    local_head=local_head_before,
+                    local_main_head=local_main_before,
+                )
 
         ref_fetch = _run_git_text(
             ["fetch", clean_remote, f"refs/heads/{clean_branch}:refs/heads/{clean_branch}", "--tags"],
@@ -590,11 +522,8 @@ def sync_local_repo(
         if ref_fetch.returncode != 0:
             detail = ref_fetch.stderr.strip() or ref_fetch.stdout.strip() or f"exit={ref_fetch.returncode}"
             is_diverged = "non-fast-forward" in detail.lower() or "rejected" in detail.lower()
-            return _error_receipt(
-                repo=str(repo_root),
-                remote=clean_remote,
-                target_branch=clean_branch,
-                error=f"非破坏性快进本地 {clean_branch} 引用失败（工作区未动）: {detail}",
+            return _fail(
+                f"非破坏性快进本地 {clean_branch} 引用失败（工作区未动）: {detail}",
                 branch=cur_branch,
                 detached=detached,
                 dirty_count=dirty_count,
@@ -607,37 +536,16 @@ def sync_local_repo(
                 local_version=_read_local_version(repo_root),
             )
 
-        updated = local_main_after != local_main_before
-        return {
-            "schema": SCHEMA_VERSION,
-            "ok": True,
-            "repo": str(repo_root),
-            "remote": clean_remote,
-            "target_branch": clean_branch,
-            "branch": cur_branch,
-            "detached": detached,
-            "dirty_count": dirty_count,
-            "in_progress_ops": in_progress_ops,
-            "sync_mode": sync_mode,
-            "skipped": False,
-            "main_ref_diverged": False,
-            "main_ref_updated": updated,
-            "tags_fetched": True,
-            "local_head": local_head_after,
-            "local_main_head": local_main_after,
-            "remote_main_head": remote_main_head,
-            "local_version": _read_local_version(repo_root),
-            "message": (
-                f"当前位于 {cur_branch}（工作区与当前分支未动），已安全快进本地 {clean_branch} 引用至 {local_main_after[:12]}"
-            ),
-            "error": "",
-        }
+        return _ok_receipt(
+            sync_mode,
+            f"当前位于 {cur_branch}（工作区与当前分支未动），已安全快进本地 {clean_branch} 引用至 {local_main_after[:12]}",
+            main_ref_updated=(local_main_after != local_main_before),
+            local_head=local_head_after,
+            local_main_head=local_main_after,
+        )
     except SyncLocalError as exc:
-        return _error_receipt(
-            repo=str(repo_root),
-            remote=clean_remote,
-            target_branch=clean_branch,
-            error=str(exc),
+        return _fail(
+            str(exc),
             branch=cur_branch,
             detached=detached,
             dirty_count=dirty_count,

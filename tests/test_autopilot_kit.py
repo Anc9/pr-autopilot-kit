@@ -53,6 +53,9 @@ class AutopilotKitTests(unittest.TestCase):
                 "scripts/merge_gate.py",
                 "scripts/pr_auto_review.py",
                 "scripts/_pr_autofix.py",
+                "scripts/release_sync.py",
+                "scripts/sync_local.py",
+                "scripts/ci/",
             ):
                 self.assertIn(req_prot, am["protected_paths"], f"{rel} missing {req_prot}")
 
@@ -622,6 +625,251 @@ class AutopilotKitTests(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["version"], "1.0.1")
             self.assertEqual(payload["checks_run"], ["check_ok.py"])
+
+    def test_speed_and_accuracy_optimizations(self) -> None:
+        # 1) pr-autopilot.yml sets queue: max so 3+ concurrent PRs don't drop waiting runs
+        ap_wf = (REPO_ROOT / "templates/.github/workflows/pr-autopilot.yml").read_text(encoding="utf-8")
+        self.assertIn("queue: max", ap_wf)
+
+        # 2) validate_review_payload rejects hallucinated line numbers exceeding actual file length
+        policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        out_of_range, errs = PR_REV.validate_review_payload(
+            {
+                "verdict": "REQUEST_CHANGES",
+                "summary": "line check",
+                "blocking_findings": [
+                    {
+                        "severity": "P0",
+                        "category": "runtime_crash",
+                        "path": "VERSION",
+                        "line": 999,
+                        "title": "oob",
+                        "evidence": "e",
+                        "repro_input": "r",
+                        "minimal_fix": "m",
+                    }
+                ],
+                "advisory_notes": [],
+            },
+            repo_root=REPO_ROOT,
+            changed_files=["VERSION"],
+            blocking_categories=policy["review"]["blocking_categories"],
+            block_severities=["P0"],
+        )
+        self.assertIsNone(out_of_range)
+        self.assertTrue(any("exceeds line count" in e for e in errs))
+
+        # Deleted file in diff (absent from snapshot) still allows line >= 1
+        ok_deleted, del_errs = PR_REV.validate_review_payload(
+            {
+                "verdict": "REQUEST_CHANGES",
+                "summary": "deleted file",
+                "blocking_findings": [
+                    {
+                        "severity": "P0",
+                        "category": "runtime_crash",
+                        "path": "removed/old.py",
+                        "line": 12,
+                        "title": "removed caller",
+                        "evidence": "e",
+                        "repro_input": "r",
+                        "minimal_fix": "m",
+                    }
+                ],
+                "advisory_notes": [],
+            },
+            repo_root=REPO_ROOT,
+            changed_files=["removed/old.py"],
+            blocking_categories=policy["review"]["blocking_categories"],
+            block_severities=["P0"],
+        )
+        self.assertIsNotNone(ok_deleted)
+        self.assertEqual(del_errs, [])
+
+        # 3) _truncate_utf8_lines cuts cleanly at newline boundary
+        raw = ("line1-中文\n" * 200).encode("utf-8")
+        trunc_txt, is_trunc = PR_REV._truncate_utf8_lines(raw, 1024, "diff")
+        self.assertTrue(is_trunc)
+        self.assertNotIn("\ufffd", trunc_txt)
+        body_part = trunc_txt.split("\n... [diff truncated", 1)[0]
+        self.assertTrue(body_part.endswith("line1-中文\n"))
+
+        # 4) block_labels (hold/wip) short-circuit BEFORE invoking git archive or AI review
+        sha = "1" * 40
+        hold_overview = {
+            "number": 33,
+            "title": "feat(x): wip work",
+            "url": "https://github.com/Acme/demo/pull/33",
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefName": "feat/wip",
+            "headRefOid": sha,
+            "baseRefName": "main",
+            "isCrossRepository": False,
+            "author": {"login": "pr-coder[bot]"},
+            "labels": [{"name": "hold"}],
+            "changedFiles": 1,
+            "reviews": [],
+        }
+        calls: list[str] = []
+
+        def _hold_runner(cmd, **_kw):
+            s = " ".join(cmd)
+            calls.append(s)
+            if "gh pr view" in s:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(hold_overview), "")
+            raise AssertionError(f"should not invoke downstream commands for held PR: {cmd}")
+
+        rc_h, res_h = PR_REV.run_autopilot(repo="Acme/demo", policy=policy, pr_number=33, runner=_hold_runner)
+        self.assertEqual((rc_h, res_h["status"]), (0, "skipped"))
+        self.assertIn("blocked by label(s): hold", res_h["reason"])
+        self.assertEqual(len(calls), 1)
+
+        # 5) _fetch_merge_gate_with_retry waits for freshly-submitted review propagation
+        attempts = [0]
+
+        def _lagging_fetch(_repo: str, _pr: int):
+            attempts[0] += 1
+            revs = [] if attempts[0] == 1 else [
+                {"author": {"login": "pr-reviewer[bot]"}, "state": "APPROVED", "commit": {"oid": sha}, "submittedAt": "2026-12-09T01:00:00Z"}
+            ]
+            return {"headRefOid": sha, "mergeable": "MERGEABLE", "reviews": revs}, ""
+
+        slept: list[float] = []
+        data_r, err_r = PR_REV._fetch_merge_gate_with_retry(
+            "Acme/demo",
+            33,
+            expected_review_head=sha,
+            required_bot_login="pr-reviewer[bot]",
+            fetch_fn=_lagging_fetch,
+            sleep_fn=slept.append,
+        )
+        self.assertEqual((attempts[0], len(slept), err_r), (2, 1, ""))
+        self.assertEqual(len(data_r["reviews"]), 1)
+
+        # 6) merge_gate.main skips second gh pr view when fetch_pr_data returns full fields
+        full_pr = {
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefOid": sha,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "baseRefName": "main",
+            "isCrossRepository": False,
+            "labels": [],
+            "changedFiles": 1,
+            "reviews": [{"author": {"login": "pr-reviewer[bot]"}, "state": "APPROVED", "commit": {"oid": sha}, "submittedAt": "2026-12-09T01:00:00Z"}],
+            "statusCheckRollup": [{"__typename": "CheckRun", "workflowName": "PR Check", "name": "PR Gate (pr-gate)", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+        }
+        orig_mg = (MERGE_GATE.fetch_pr_data, MERGE_GATE.fetch_pr_guardrail_meta, MERGE_GATE.fetch_pr_files)
+        try:
+            MERGE_GATE.fetch_pr_data = lambda _r, _p: (full_pr, "")
+            MERGE_GATE.fetch_pr_guardrail_meta = lambda _r, _p: (_ for _ in ()).throw(AssertionError("redundant call"))
+            MERGE_GATE.fetch_pr_files = lambda _r, _p: ([{"filename": "app/a.py", "additions": 1, "deletions": 0}], "")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_mg = MERGE_GATE.main(["--pr", "5", "--policy", str(REPO_ROOT / ".autopilot/policy.json"), "--json"])
+            self.assertEqual(rc_mg, 0)
+            self.assertTrue(json.loads(buf.getvalue())["ok"])
+        finally:
+            MERGE_GATE.fetch_pr_data, MERGE_GATE.fetch_pr_guardrail_meta, MERGE_GATE.fetch_pr_files = orig_mg
+
+        # 7) _pr_autofix uses forced '+' refspec so force-pushed PR branches fetch cleanly
+        fetch_cmds: list[list[str]] = []
+
+        def _force_fetch_runner(cmd, **_kw):
+            s = " ".join(cmd)
+            if "issues/10/comments" in s:
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if " fetch " in s:
+                fetch_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if " rev-parse " in s:
+                return subprocess.CompletedProcess(cmd, 0, "9" * 40 + "\n", "")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        out_f, _ = PR_AUTOFIX.attempt_bounded_autofix(
+            repo="Acme/demo",
+            pr_number=10,
+            pr_meta={"baseRefName": "main", "headRefName": "feat/rebased", "headRefOid": sha, "isCrossRepository": False, "labels": [], "changedFiles": 1, "title": "fix: x"},
+            pr_files=[{"filename": "app/x.py", "additions": 1, "deletions": 0}],
+            head_sha=sha,
+            trigger="ci-failed",
+            failure_context="FAILED (failures=1)",
+            policy=policy,
+            repo_root=REPO_ROOT,
+            agy_bin="agy",
+            gh_bot_path=REPO_ROOT / "scripts/gh_bot.py",
+            runner=_force_fetch_runner,
+        )
+        self.assertEqual(out_f, "superseded")
+        self.assertIn("+refs/heads/feat/rebased:refs/remotes/origin/feat/rebased", fetch_cmds[0])
+
+        # 8) auto_release_changelog exempts chore(release): PRs in automatic mode & defaults auto_since_pr=1
+        self.assertEqual(AUTO_REL.DEFAULT_AUTO_SINCE_PR, 1)
+        rel_pr_ev = {
+            "pull_request": {
+                "number": 2,
+                "title": "chore(release): v1.2.0",
+                "merged": True,
+                "merged_at": "2026-12-09T02:00:00Z",
+                "base": {"ref": "main"},
+                "labels": [],
+                "body": "",
+            }
+        }
+        rc_rel, res_rel = AUTO_REL.run_auto_release(
+            repo_root=REPO_ROOT,
+            policy_path=REPO_ROOT / ".autopilot/policy.json",
+            event_data=rel_pr_ev,
+            token="",
+        )
+        self.assertEqual((rc_rel, res_rel["status"], res_rel["reason"]), (0, "skipped", "release-pr-exempt"))
+        selected = AUTO_REL.select_unarchived_merged_prs([rel_pr_ev["pull_request"]], set(), min_pr=1)
+        self.assertEqual(selected, [])
+
+        # 9) pr_status_card handles single-job verify, settles external-golden-drift & result=None
+        st_card = STATUS_CARD.make_initial_state(8, head_sha=sha, max_autofix_rounds=3)
+        STATUS_CARD.apply_pr_check(st_card, head_sha=sha, linux_result="success", win_result="")
+        self.assertEqual(st_card["stages"]["pr_check"]["state"], "ok")
+        self.assertNotIn("windows-smoke", st_card["stages"]["pr_check"]["detail"])
+        STATUS_CARD.apply_autopilot_start(st_card, head_sha=sha, pr_check_conclusion="failure")
+        self.assertEqual(st_card["stages"]["autofix"]["state"], "run")
+        STATUS_CARD.apply_autopilot_end(st_card, {"status": "needs-human", "reason": "external-golden-drift", "head_sha": sha, "blockers": ["drift"]})
+        self.assertEqual(st_card["stages"]["autofix"]["state"], "skip")
+        STATUS_CARD.apply_autopilot_start(st_card, head_sha=sha, pr_check_conclusion="success")
+        STATUS_CARD.apply_autopilot_end(st_card, None, exit_code=1)
+        self.assertEqual(st_card["stages"]["ai_review"]["state"], "fail")
+
+        # 10) Prompt is domain-agnostic (no leaked BMS/firmware text) & default block severity is P0 only
+        self.assertEqual(PR_REV.DEFAULT_BLOCK_SEVERITIES, ("P0",))
+        prompt = PR_REV.build_review_prompt({"number": 1, "title": "fix: a", "headRefOid": sha, "baseRefName": "main"}, "", ["a.py"], "+x", policy)
+        self.assertNotIn("BMS", prompt)
+        self.assertNotIn("firmware", prompt)
+
+        # 11) Single git-dir check in sync_local / cleanup_merged_branches detects in-progress ops accurately
+        self.assertEqual(SYNC_LOCAL._detect_in_progress_ops(REPO_ROOT), [])
+        self.assertEqual(CLEANUP._has_in_progress_ops(REPO_ROOT), [])
+        with tempfile.TemporaryDirectory() as td_op:
+            op_repo = Path(td_op)
+            subprocess.run(["git", "init", "-q"], cwd=str(op_repo), check=True)
+            (op_repo / ".git" / "MERGE_HEAD").write_text(sha + "\n", encoding="utf-8")
+            self.assertEqual(SYNC_LOCAL._detect_in_progress_ops(op_repo), ["MERGE_HEAD"])
+            self.assertEqual(CLEANUP._has_in_progress_ops(op_repo), ["MERGE_HEAD"])
+
+        # 12) cleanup_merged_branches still executes sync_local when auto_cleanup_merged_branches=false
+        with tempfile.TemporaryDirectory() as td:
+            pol_nc = Path(td) / "pol.json"
+            pol_nc.write_text(json.dumps({"repository": "Anc9/pr-autopilot-kit", "default_branch": "main", "release": {"auto_cleanup_merged_branches": False}}), encoding="utf-8")
+            synced = []
+            rc_nc, res_nc = CLEANUP.cleanup_local_merged_branches(
+                local_repo=REPO_ROOT,
+                policy_path=pol_nc,
+                run_sync_local=True,
+                token="",
+                sync_fn=lambda repo, **_kw: (synced.append(repo) or {"ok": True, "sync_mode": "ff-only-pull", "local_version": "1.1.0", "local_head": sha, "message": "ok"}),
+            )
+            self.assertEqual((rc_nc, res_nc["status"], len(synced)), (0, "synced-only", 1))
 
 
 if __name__ == "__main__":

@@ -46,9 +46,14 @@ REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 SKIP_LABELS = frozenset({"skip-release", "no-changelog"})
 RELEASE_GATE_LABEL = "release"
 SUPPORTED_STRATEGIES = frozenset({"per-pr", "batch", "label-gated"})
-DEFAULT_AUTO_SINCE_PR = 58
+DEFAULT_AUTO_SINCE_PR = 1
+RELEASE_PR_TITLE_RE = re.compile(r"^chore\(release\):\s+", re.IGNORECASE)
 PULLS_PAGE_SIZE = 100
 MAX_SCAN_PAGES = 5
+
+
+def is_release_pr_title(title: Any) -> bool:
+    return bool(RELEASE_PR_TITLE_RE.match(str(title or "").strip()))
 
 
 def _is_positive_int(val: Any) -> bool:
@@ -305,6 +310,8 @@ def select_unarchived_merged_prs(
             labels = set(extract_label_names(obj.get("labels")))
             if labels & SKIP_LABELS:
                 continue
+            if is_release_pr_title(spec.get("title")):
+                continue
             if require_release_label and RELEASE_GATE_LABEL not in labels:
                 continue
         selected.append(spec)
@@ -364,6 +371,8 @@ def github_get_json(path: str, token: str, *, timeout: int = 30) -> Any:
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace").strip()[:300]
         raise RuntimeError(f"GitHub API GET {path} failed ({exc.code}): {detail}") from None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        raise RuntimeError(f"GitHub API GET {path} error: {exc}") from None
 
 
 def _default_runner(cmd: Sequence[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -439,6 +448,9 @@ def run_auto_release(
             return 1, {"ok": False, "status": "error", "reason": str(exc)}
         event_go = go
         event_trig_reason = trig_reason
+        if is_release_pr_title(spec.get("title")):
+            event_go = False
+            event_trig_reason = "release-pr-exempt"
         if strategy == "batch":
             return 0, {"ok": True, "status": "skipped", "pr": spec["pr"], "reason": trig_reason}
         if token:
@@ -460,8 +472,8 @@ def run_auto_release(
                 include_event_pr=spec["pr"],
             )
             if not specs:
-                if not go:
-                    return 0, {"ok": True, "status": "skipped", "pr": spec["pr"], "reason": trig_reason}
+                if not event_go:
+                    return 0, {"ok": True, "status": "skipped", "pr": spec["pr"], "reason": event_trig_reason}
                 return 0, {
                     "ok": True,
                     "status": "noop",
@@ -469,8 +481,8 @@ def run_auto_release(
                     "reason": "all candidate merged PRs are already archived or excluded",
                 }
         else:
-            if not go:
-                return 0, {"ok": True, "status": "skipped", "pr": spec["pr"], "reason": trig_reason}
+            if not event_go:
+                return 0, {"ok": True, "status": "skipped", "pr": spec["pr"], "reason": event_trig_reason}
             specs = [{k: v for k, v in spec.items() if not k.startswith("_")}]
     else:
         try:
@@ -576,6 +588,10 @@ def run_auto_release(
             os.environ["AUTOPILOT_POLICY_PATH"] = str(pol_file.resolve())
         try:
             proc = runner(cmd, cwd=repo_root)
+        except subprocess.TimeoutExpired as exc:
+            return 1, {"ok": False, "status": "error", "prs": [s["pr"] for s in specs], "reason": f"release_sync apply timed out after {exc.timeout}s"}
+        except OSError as exc:
+            return 1, {"ok": False, "status": "error", "prs": [s["pr"] for s in specs], "reason": f"failed to launch release_sync apply: {exc}"}
         finally:
             if prev_pol_env is None:
                 os.environ.pop("AUTOPILOT_POLICY_PATH", None)
@@ -673,7 +689,7 @@ def _write_step_summary(result: dict[str, Any]) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Auto release & CHANGELOG sync wrapper for GitHub Actions")
-    parser.add_argument("--repo-root", type=Path, default=REPO_ROOT, help="Git repository root")
+    parser.add_argument("--repo-root", type=Path, default=None, help="Git repository root (defaults to cwd when --policy is outside kit)")
     parser.add_argument("--policy", type=Path, default=None, help="Path to trusted .autopilot/policy.json")
     parser.add_argument("--event-path", type=Path, default=None, help="GitHub pull_request_target event JSON")
     parser.add_argument("--manual", action="store_true", help="workflow_dispatch backfill/catch-up mode")
@@ -691,8 +707,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             event_data = loaded
 
     token = (os.environ.get("GITHUB_TOKEN") or "").strip()
+    if args.repo_root is not None:
+        resolved_root = args.repo_root.resolve()
+    elif args.policy is not None:
+        try:
+            args.policy.resolve().relative_to(REPO_ROOT.resolve())
+            resolved_root = REPO_ROOT
+        except ValueError:
+            resolved_root = Path.cwd().resolve()
+    else:
+        resolved_root = REPO_ROOT
     rc, result = run_auto_release(
-        repo_root=args.repo_root.resolve(),
+        repo_root=resolved_root,
         policy_path=args.policy,
         event_data=event_data,
         explicit_prs_raw=args.prs,

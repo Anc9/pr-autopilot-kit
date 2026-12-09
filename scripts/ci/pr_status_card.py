@@ -488,9 +488,11 @@ def apply_pr_check(
     ts = now_iso or _iso_utc()
     clean_head = _clean_sha(head_sha)
     lres = (linux_result or "unknown").strip().lower()
-    wres = (win_result or "unknown").strip().lower()
-    gate_ok = lres == "success" and wres == "success"
-    cancelled = not gate_ok and {lres, wres}.issubset({"cancelled", "skipped", "success"})
+    has_win = bool((win_result or "").strip())
+    wres = win_result.strip().lower() if has_win else ""
+    gate_ok = lres == "success" and (not has_win or wres == "success")
+    statuses = {lres, wres} if has_win else {lres}
+    cancelled = not gate_ok and statuses.issubset({"cancelled", "skipped", "success"})
 
     prev_head = state.get("head_sha") or ""
     sha_changed = bool(clean_head and prev_head and clean_head != prev_head)
@@ -525,7 +527,12 @@ def apply_pr_check(
         )
 
     dur_txt = _fmt_duration(duration_sec)
-    parts = [f"linux-verify: {lres}", f"windows-smoke: {wres}", f"pr-gate: {'success' if gate_ok else 'failure'}"]
+    parts = (
+        [f"linux-verify: {lres}", f"windows-smoke: {wres}"]
+        if has_win
+        else [f"verify: {lres}"]
+    )
+    parts.append(f"pr-gate: {'success' if gate_ok else 'failure'}")
     if job_notes:
         parts.append(job_notes)
     detail = " · ".join(parts)
@@ -560,7 +567,11 @@ def apply_pr_check(
         ts=ts,
         stage="PR Check",
         status=st,
-        note=f"{badge}{sha_tag} · linux={lres}, win={wres}" + (f" ({dur_txt})" if dur_txt else ""),
+        note=(
+            f"{badge}{sha_tag} · linux={lres}, win={wres}"
+            if has_win
+            else f"{badge}{sha_tag} · verify={lres}"
+        ) + (f" ({dur_txt})" if dur_txt else ""),
         run_id=run_id,
         run_url=run_url,
     )
@@ -682,6 +693,9 @@ def apply_autopilot_end(
     if not isinstance(result, dict):
         if state.get("merged"):
             return False
+        for active_key in ("ai_review", "autofix"):
+            if state["stages"][active_key]["state"] == "run":
+                _set_stage(state, active_key, status="fail", badge="执行中断", detail=f"PR Autopilot 异常退出 (exit={exit_code})", node_sub="中断", run_id=run_id, run_url=run_url, updated_at=ts)
         _set_stage(
             state,
             "merge_gate",
@@ -739,6 +753,15 @@ def apply_autopilot_end(
         if "draft" in low_reason:
             _set_stage(state, "ai_review", status="skip", badge="Draft 跳过", detail="Draft PR 自动跳过审阅与合入", node_sub="Draft", run_id=run_id, run_url=run_url, updated_at=ts)
             _append_history(state, ts=ts, stage="PR Autopilot", status="skip", note="skipped: Draft PR", run_id=run_id, run_url=run_url)
+            state["updated_at"] = ts
+            _recompute_headline(state)
+            return True
+        if "blocked by label" in low_reason:
+            _set_stage(state, "ai_review", status="skip", badge="标签暂停", detail=reason, node_sub="标签暂停", run_id=run_id, run_url=run_url, updated_at=ts)
+            if state["stages"]["autofix"]["state"] == "run":
+                _set_stage(state, "autofix", status="skip", badge="标签暂停", detail=reason, node_sub="暂停", run_id=run_id, run_url=run_url, updated_at=ts)
+            _set_stage(state, "merge_gate", status="warn", badge="标签暂停", detail=reason, node_sub="暂停", run_id=run_id, run_url=run_url, updated_at=ts)
+            _append_history(state, ts=ts, stage="PR Autopilot", status="skip", note=reason, run_id=run_id, run_url=run_url)
             state["updated_at"] = ts
             _recompute_headline(state)
             return True
@@ -964,21 +987,23 @@ def apply_autopilot_end(
                 _set_stage(state, "autofix", status="fail", badge="修复中止", detail=first_blocker, node_sub="中止", meta=round_meta, run_id=run_id, run_url=run_url, updated_at=ts)
             mg_badge = "CI 失败停车"
         elif reason == "autofix-exhausted":
+            af_max = state["autofix_max"]
             if has_review_action:
-                _set_stage(state, "ai_review", status="fail", badge="P0 打回", detail="2 轮修复后仍有 P0 阻塞项", node_sub="P0 打回", run_id=run_id, run_url=run_url, updated_at=ts)
+                _set_stage(state, "ai_review", status="fail", badge="P0 打回", detail=f"{af_max} 轮修复后仍有 P0 阻塞项", node_sub="P0 打回", run_id=run_id, run_url=run_url, updated_at=ts)
             else:
-                _set_stage(state, "pr_check", status="fail", badge="未通过", detail="2 轮修复后 CI 仍未通过", node_sub="失败", updated_at=ts)
+                _set_stage(state, "pr_check", status="fail", badge="未通过", detail=f"{af_max} 轮修复后 CI 仍未通过", node_sub="失败", updated_at=ts)
             _set_stage(state, "autofix", status="fail", badge=f"额度耗尽 {round_meta}", detail="已达最大自动修复轮次，转人工处理", node_sub=f"耗尽 {round_meta}", meta=round_meta, run_id=run_id, run_url=run_url, updated_at=ts)
             mg_badge = "修复超限"
         elif reason in {"changes-requested", "self-review-blocked"}:
             _set_stage(state, "ai_review", status="fail", badge="打回/阻断", detail=first_blocker, node_sub="打回", meta=rev_dur or "—", run_id=run_id, run_url=run_url, updated_at=ts)
             mg_badge = "审阅打回"
         else:
-            # Other autofix escalation reason (autofix-failed, autofix-no-changes, autofix-dev-check-failed, etc.)
             if has_review_action:
                 _set_stage(state, "ai_review", status="fail", badge="P0 打回", detail="存在 P0 阻塞项", node_sub="P0 打回", meta=rev_dur or "—", run_id=run_id, run_url=run_url, updated_at=ts)
-            if reason.startswith("autofix"):
-                _set_stage(state, "autofix", status="fail", badge=reason, detail=first_blocker, node_sub="修复失败", meta=round_meta, run_id=run_id, run_url=run_url, updated_at=ts)
+            if reason == "external-golden-drift":
+                _set_stage(state, "autofix", status="skip", badge="基线漂移跳过", detail=first_blocker, node_sub="漂移跳过", meta=round_meta, run_id=run_id, run_url=run_url, updated_at=ts)
+            elif reason.startswith("autofix") or state["stages"]["autofix"]["state"] == "run":
+                _set_stage(state, "autofix", status="fail", badge=reason or "修复中止", detail=first_blocker, node_sub="修复失败", meta=round_meta, run_id=run_id, run_url=run_url, updated_at=ts)
             mg_badge = reason or "needs-human"
 
         _set_stage(

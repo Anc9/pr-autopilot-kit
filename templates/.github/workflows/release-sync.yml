@@ -42,7 +42,6 @@ jobs:
       - name: Align local main branch with origin/main
         run: |
           set -euo pipefail
-          git fetch origin --tags --prune
           git checkout -B main origin/main
 
       - name: Run atomic release and changelog sync

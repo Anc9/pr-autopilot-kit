@@ -170,6 +170,7 @@ def sign_rs256(signing_input: bytes, pem_path: Path) -> bytes:
             [openssl_bin, "dgst", "-sha256", "-sign", str(pem_path)],
             input=signing_input,
             capture_output=True,
+            timeout=30,
             check=False,
         )
         if proc.returncode != 0:
@@ -244,6 +245,9 @@ def _git_current_branch(repo_dir: Path) -> str:
         ["git", "-C", str(repo_dir), "rev-parse", "--abbrev-ref", "HEAD"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
         check=False,
     )
     if proc.returncode != 0:
@@ -372,7 +376,16 @@ def cmd_commit(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("Commit message (-m or --message-file) is required unless --amend-author is set.")
         git_cmd.extend(["-m", msg])
 
-    proc = subprocess.run(git_cmd, env=env, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        git_cmd,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"git commit failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
 
@@ -380,6 +393,9 @@ def cmd_commit(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
         check=True,
     ).stdout.strip()
     return {
@@ -441,7 +457,16 @@ def cmd_push(
             push_cmd.append("--force-with-lease")
         push_cmd.extend(["-u", remote_url, f"HEAD:refs/heads/{branch}"])
 
-        proc = subprocess.run(push_cmd, env=env, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            push_cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            check=False,
+        )
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).replace(minted["token"], "***")
             raise RuntimeError(f"git push failed (rc={proc.returncode}): {err.strip()}")
@@ -660,10 +685,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--as", dest="role", default="all", help="Bot role key or 'all' (default: all)")
 
     p_auth = sub.add_parser("git-author", help="Print canonical bot GIT_AUTHOR_* / GIT_COMMITTER_* metadata")
-    p_auth.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. gemini)")
+    p_auth.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. coder)")
 
     p_commit = sub.add_parser("commit", help="Create a git commit attributed to a coder bot on a feature branch")
-    p_commit.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. gemini)")
+    p_commit.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. coder)")
     p_commit.add_argument("--repo", default=".", help="Git worktree path (default: cwd)")
     p_commit.add_argument("-m", "--message", default="", help="Commit message")
     p_commit.add_argument("--message-file", default="", help="Read commit message from UTF-8 file")
@@ -671,13 +696,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_commit.add_argument("--amend-author", action="store_true", help="Amend HEAD author/committer to the bot identity")
 
     p_push = sub.add_parser("push", help="Push a non-main feature branch using a coder bot installation token")
-    p_push.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. gemini)")
+    p_push.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. coder)")
     p_push.add_argument("--repo", default=".", help="Git worktree path (default: cwd)")
     p_push.add_argument("--branch", default="", help="Target branch name (default: current worktree branch)")
     p_push.add_argument("--force-with-lease", action="store_true", help="Pass --force-with-lease to git push")
 
     p_pr = sub.add_parser("pr-create", help="Open a GitHub PR authored by a coder bot")
-    p_pr.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. gemini)")
+    p_pr.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. coder)")
     p_pr.add_argument("--repo", default=".", help="Git worktree path (default: cwd)")
     p_pr.add_argument("--head", default="", help="Head feature branch (default: current worktree branch)")
     p_pr.add_argument("--base", default="main", help="Base branch (default: main)")
@@ -687,7 +712,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--draft", action="store_true", help="Open as draft PR")
 
     p_rev = sub.add_parser("pr-review", help="Submit APPROVE / REQUEST_CHANGES / COMMENT review as a reviewer bot")
-    p_rev.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. codex)")
+    p_rev.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. reviewer)")
     p_rev.add_argument("--pr", type=int, required=True, help="Pull request number")
     ev_group = p_rev.add_mutually_exclusive_group(required=True)
     ev_group.add_argument("--approve", dest="event", action="store_const", const="APPROVE", help="Approve PR")
@@ -711,7 +736,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--comments-json", default="", help="Optional JSON file of inline review comments")
 
     p_cmt = sub.add_parser("pr-comment", help="Post a PR conversation comment as a bot")
-    p_cmt.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. gemini or codex)")
+    p_cmt.add_argument("--as", dest="role", required=True, help="Bot role key (e.g. coder or reviewer)")
     p_cmt.add_argument("--pr", type=int, required=True, help="Pull request number")
     p_cmt.add_argument("--body", default="", help="Comment body")
     p_cmt.add_argument("--body-file", default="", help="Read comment body from UTF-8 file")
@@ -731,7 +756,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_bot_config(cfg_path)
         extra_repo = getattr(args, "repo", "") or ""
         if extra_repo:
-            load_bot_config(cfg_path, repo_root=Path(extra_repo).resolve())
+            extra_root = Path(extra_repo).resolve()
+            assert_outside_repo(cfg_path, repo_root=extra_root, label="GitHub App config")
+            for role_key, bot in cfg["bots"].items():
+                assert_outside_repo(bot["private_key_path"], repo_root=extra_root, label=f"private key for {role_key}")
         if args.command == "check":
             res = cmd_check(cfg, args.role)
         elif args.command == "git-author":

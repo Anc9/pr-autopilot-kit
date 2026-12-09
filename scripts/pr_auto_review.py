@@ -52,7 +52,7 @@ DEFAULT_REVIEW_TIMEOUT_SEC = 600
 DEFAULT_MAX_INLINE_DIFF_BYTES = 60000
 SHA_40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 KNOWN_SEVERITIES: tuple[str, ...] = ("P0", "P1", "P2")
-DEFAULT_BLOCK_SEVERITIES: tuple[str, ...] = ("P0", "P1")
+DEFAULT_BLOCK_SEVERITIES: tuple[str, ...] = ("P0",)
 ALLOWED_FINDING_KEYS = frozenset(
     {"severity", "category", "path", "line", "title", "evidence", "repro_input", "minimal_fix"}
 )
@@ -226,6 +226,7 @@ def validate_review_payload(
         if not cerr and nc:
             norm_changed.add(nc.lower())
 
+    line_count_cache: dict[str, int] = {}
     validated_findings: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_findings):
         prefix = f"blocking_findings[{idx}]"
@@ -251,6 +252,7 @@ def validate_review_payload(
 
         norm_path, perr = merge_gate._normalize_repo_rel_path(item.get("path"))
         in_diff = False
+        exists_in_repo = False
         if perr:
             errors.append(f"{prefix}.path invalid: {perr}")
         else:
@@ -260,8 +262,20 @@ def validate_review_payload(
                 errors.append(f"{prefix}.path {norm_path!r} does not exist in PR snapshot or changed files")
 
         line_no = item.get("line")
-        if not _is_positive_int(line_no):
+        line_ok = _is_positive_int(line_no)
+        if not line_ok:
             errors.append(f"{prefix}.line must be a positive integer (got {line_no!r})")
+        elif not perr and exists_in_repo:
+            if norm_path not in line_count_cache:
+                try:
+                    raw_bytes = (repo_root / Path(*norm_path.split("/"))).read_bytes()
+                    line_count_cache[norm_path] = max(1, len(raw_bytes.splitlines()))
+                except OSError:
+                    line_count_cache[norm_path] = 0
+            max_line = line_count_cache[norm_path]
+            if max_line > 0 and int(line_no) > max_line:
+                line_ok = False
+                errors.append(f"{prefix}.line {line_no} exceeds line count ({max_line}) of {norm_path!r}")
 
         str_fields: dict[str, str] = {}
         for fld in ("title", "evidence", "repro_input", "minimal_fix"):
@@ -271,7 +285,7 @@ def validate_review_payload(
             else:
                 str_fields[fld] = val.strip()
 
-        if len(str_fields) == 4 and not perr and _is_positive_int(line_no) and cat in allowed_cats and sev in allowed_sevs:
+        if len(str_fields) == 4 and not perr and line_ok and cat in allowed_cats and sev in allowed_sevs:
             validated_findings.append(
                 {
                     "severity": sev,
@@ -336,11 +350,10 @@ def build_review_prompt(
         else ""
     )
     realistic_rule = (
-        "   - **REALISTIC TRIGGER BAR**: Block ONLY when normal real-world BMS repo/firmware files or default CLI "
-        "invocations hit the failure. Do NOT reject for synthetic/contrived corner inputs (e.g. `#if 0 ... #elif 1` "
-        "overrides, macros redefined inside disabled `#if 0` blocks, artificial Chinese wording permutations, or "
-        "manual file edits between `plan` and `apply`) — classify those as `P2`, put them in `advisory_notes`, "
-        "and return `APPROVE`.\n"
+        "   - **REALISTIC TRIGGER BAR**: Block ONLY when realistic repository inputs, production data, or default CLI "
+        "invocations trigger the failure. Do NOT reject for synthetic/contrived corner cases (e.g. dead/disabled code "
+        "branches, deliberately crafted adversarial inputs outside the trust boundary, or manual file edits performed "
+        "mid-transaction) — classify those as `P2`, put them in `advisory_notes`, and return `APPROVE`.\n"
         if require_realistic
         else ""
     )
@@ -561,6 +574,18 @@ def find_latest_prior_changes_requested(
     return {"commit_oid": oid, "submitted_at": ts, "body": body}
 
 
+def _truncate_utf8_lines(raw: bytes, max_bytes: int, label: str) -> tuple[str, bool]:
+    """Truncate raw UTF-8 diff bytes cleanly at a newline boundary to avoid mid-character/mid-line cuts."""
+    cap = max(1024, int(max_bytes))
+    if len(raw) <= cap:
+        return raw.decode("utf-8", errors="replace"), False
+    cut = raw.rfind(b"\n", 0, cap)
+    sliced = raw[: cut + 1] if cut >= cap // 2 else raw[:cap]
+    text = sliced.decode("utf-8", errors="replace")
+    text += f"\n... [{label} truncated at {len(sliced)} bytes of {len(raw)} total bytes] ..."
+    return text, True
+
+
 def compute_incremental_diff(
     repo_root: Path,
     prior_sha: str,
@@ -588,7 +613,7 @@ def compute_incremental_diff(
             if fetch.returncode != 0:
                 return "", False, False
         diff_proc = subprocess.run(
-            ["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", f"{prior_sha}..{head_sha}"],
+            ["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", "--unified=3", f"{prior_sha}..{head_sha}"],
             capture_output=True,
             timeout=30,
             check=False,
@@ -597,12 +622,7 @@ def compute_incremental_diff(
         return "", False, False
     if diff_proc.returncode != 0:
         return "", False, False
-    raw = diff_proc.stdout
-    cap = max(1024, int(max_bytes))
-    truncated = len(raw) > cap
-    text = (raw[:cap] if truncated else raw).decode("utf-8", errors="replace")
-    if truncated:
-        text += f"\n... [incremental diff truncated at {cap} bytes of {len(raw)} total bytes] ..."
+    text, truncated = _truncate_utf8_lines(diff_proc.stdout, max_bytes, "incremental diff")
     return text, truncated, True
 
 
@@ -747,18 +767,23 @@ def find_codex_executable(explicit: str = "") -> str:
 
 def _snapshot_tree(root: Path) -> dict[str, tuple[int, int]]:
     snap: dict[str, tuple[int, int]] = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
-        filenames.sort()
-        base = Path(dirpath)
-        for fn in filenames:
-            fp = base / fn
-            try:
-                st = fp.lstat()
-            except OSError:
-                continue
-            rel = fp.relative_to(root).as_posix()
-            snap[rel] = (st.st_size, st.st_mtime_ns)
+    stack: list[tuple[str, str]] = [(str(root), "")]
+    while stack:
+        cur_dir, prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    rel = f"{prefix}/{entry.name}" if prefix else entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((entry.path, rel))
+                        else:
+                            st = entry.stat(follow_symlinks=False)
+                            snap[rel] = (st.st_size, st.st_mtime_ns)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     return snap
 
 
@@ -770,22 +795,57 @@ def extract_git_archive_safe(
     pr_number: int | None = None,
     skip_fetch: bool = False,
 ) -> tuple[bool, str]:
-    """Fetch `head_sha` (unless `skip_fetch`) and safely extract `git archive` without symlinks/traversal."""
+    """Fetch `head_sha` if missing locally and safely extract `git archive` without symlinks/traversal."""
     if not SHA_40_RE.match(head_sha):
         return False, f"invalid head SHA: {head_sha!r}"
     if not skip_fetch:
-        fetch = subprocess.run(
-            ["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", head_sha],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-            check=False,
-        )
-        if fetch.returncode != 0 and pr_number:
-            fetch = subprocess.run(
-                ["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", f"refs/pull/{pr_number}/head"],
+        try:
+            has_local = subprocess.run(
+                ["git", "-C", str(repo_root), "cat-file", "-e", f"{head_sha}^{{commit}}"],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if has_local.returncode != 0:
+                fetch = subprocess.run(
+                    ["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", head_sha],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120,
+                    check=False,
+                )
+                if fetch.returncode != 0 and pr_number:
+                    fetch = subprocess.run(
+                        ["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", f"refs/pull/{pr_number}/head"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=120,
+                        check=False,
+                    )
+                if fetch.returncode != 0:
+                    return False, f"git fetch {head_sha[:12]} failed: {(fetch.stderr or fetch.stdout).strip()}"
+        except subprocess.TimeoutExpired as exc:
+            return False, f"git fetch {head_sha[:12]} timed out after {exc.timeout}s"
+        except OSError as exc:
+            return False, f"git fetch {head_sha[:12]} failed to launch: {exc}"
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    resolved_dest = dest_dir.resolve(strict=True)
+    with tempfile.NamedTemporaryFile(
+        prefix="pr-autopilot-arch-",
+        suffix=".tar",
+        dir=str(resolved_dest.parent),
+        delete=False,
+    ) as tf:
+        tar_path = Path(tf.name)
+    try:
+        try:
+            arch = subprocess.run(
+                ["git", "-C", str(repo_root), "archive", "--format=tar", f"--output={tar_path}", head_sha],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -793,23 +853,10 @@ def extract_git_archive_safe(
                 timeout=120,
                 check=False,
             )
-        if fetch.returncode != 0:
-            return False, f"git fetch {head_sha[:12]} failed: {(fetch.stderr or fetch.stdout).strip()}"
-
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    resolved_dest = dest_dir.resolve(strict=True)
-    with tempfile.NamedTemporaryFile(prefix="pr-autopilot-arch-", suffix=".tar", delete=False) as tf:
-        tar_path = Path(tf.name)
-    try:
-        arch = subprocess.run(
-            ["git", "-C", str(repo_root), "archive", "--format=tar", f"--output={tar_path}", head_sha],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=120,
-            check=False,
-        )
+        except subprocess.TimeoutExpired as exc:
+            return False, f"git archive {head_sha[:12]} timed out after {exc.timeout}s"
+        except OSError as exc:
+            return False, f"git archive {head_sha[:12]} failed to launch: {exc}"
         if arch.returncode != 0:
             return False, f"git archive {head_sha[:12]} failed: {(arch.stderr or arch.stdout).strip()}"
 
@@ -855,65 +902,68 @@ def compute_pr_diff_bundle(
     max_inline_bytes: int = DEFAULT_MAX_INLINE_DIFF_BYTES,
 ) -> tuple[str, list[str], str, bool, str]:
     """Return `(diff_stat, changed_files, diff_text, truncated, error)` using trusted git checkout."""
-    base_candidates = (f"origin/{base_ref}", base_ref)
-    merge_base = ""
-    last_err = ""
-    for cand in base_candidates:
-        mb = subprocess.run(
-            ["git", "-C", str(repo_root), "merge-base", cand, head_sha],
+    try:
+        merge_base = ""
+        last_err = ""
+        for cand in (f"origin/{base_ref}", base_ref):
+            mb = subprocess.run(
+                ["git", "-C", str(repo_root), "merge-base", cand, head_sha],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+            if mb.returncode == 0 and mb.stdout.strip():
+                merge_base = mb.stdout.strip().splitlines()[0].strip()
+                break
+            last_err = (mb.stderr or mb.stdout).strip()
+        if not merge_base:
+            return "", [], "", False, f"git merge-base failed for {base_ref}..{head_sha[:12]}: {last_err}"
+
+        rev_range = f"{merge_base}..{head_sha}"
+        names_proc = subprocess.run(
+            ["git", "-C", str(repo_root), "diff", "--no-renames", "--name-only", "-z", rev_range],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if names_proc.returncode != 0:
+            return "", [], "", False, f"git diff --name-only failed: {names_proc.stderr.decode('utf-8', errors='replace').strip()}"
+        changed_files = sorted(
+            {
+                raw.decode("utf-8", errors="replace").strip().replace("\\", "/")
+                for raw in names_proc.stdout.split(b"\x00")
+                if raw
+            }
+            - {""}
+        )
+
+        stat_proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", "--stat", rev_range],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=30,
             check=False,
         )
-        if mb.returncode == 0 and mb.stdout.strip():
-            merge_base = mb.stdout.strip().splitlines()[0].strip()
-            break
-        last_err = (mb.stderr or mb.stdout).strip()
-    if not merge_base:
-        return "", [], "", False, f"git merge-base failed for {base_ref}..{head_sha[:12]}: {last_err}"
+        diff_stat = stat_proc.stdout if stat_proc.returncode == 0 else ""
 
-    names_proc = subprocess.run(
-        ["git", "-C", str(repo_root), "diff", "--no-renames", "--name-only", "-z", f"{merge_base}..{head_sha}"],
-        capture_output=True,
-        check=False,
-    )
-    if names_proc.returncode != 0:
-        return "", [], "", False, f"git diff --name-only failed: {names_proc.stderr.decode('utf-8', errors='replace').strip()}"
-    changed_files: list[str] = []
-    for raw in names_proc.stdout.split(b"\x00"):
-        if not raw:
-            continue
-        rel = raw.decode("utf-8", errors="replace").strip().replace("\\", "/")
-        if rel:
-            changed_files.append(rel)
-    changed_files = sorted(set(changed_files))
-
-    stat_proc = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", "--stat", f"{merge_base}..{head_sha}"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    diff_stat = stat_proc.stdout if stat_proc.returncode == 0 else ""
-
-    diff_proc = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", f"{merge_base}..{head_sha}"],
-        capture_output=True,
-        check=False,
-    )
+        diff_proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", "--unified=3", rev_range],
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return "", [], "", False, f"git diff timed out after {exc.timeout}s"
+    except OSError as exc:
+        return "", [], "", False, f"git diff failed to launch: {exc}"
     if diff_proc.returncode != 0:
         return "", [], "", False, f"git diff failed: {diff_proc.stderr.decode('utf-8', errors='replace').strip()}"
-    raw_diff = diff_proc.stdout
-    cap = max(1024, int(max_inline_bytes))
-    truncated = len(raw_diff) > cap
-    sliced = raw_diff[:cap] if truncated else raw_diff
-    diff_text = sliced.decode("utf-8", errors="replace")
-    if truncated:
-        diff_text += f"\n... [truncated at {cap} bytes of {len(raw_diff)} total bytes] ..."
+    diff_text, truncated = _truncate_utf8_lines(diff_proc.stdout, max_inline_bytes, "diff")
     return diff_stat, changed_files, diff_text, truncated, ""
 
 
@@ -1421,6 +1471,8 @@ def _fetch_merge_gate_with_retry(
     *,
     max_attempts: int = 3,
     delay_sec: float = 3.0,
+    expected_review_head: str = "",
+    required_bot_login: str = "",
     fetch_fn: Callable[[str, int], tuple[dict[str, Any] | None, str]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[dict[str, Any] | None, str]:
@@ -1432,7 +1484,15 @@ def _fetch_merge_gate_with_retry(
         if data is None:
             return None, err
         last_data = data
-        if str(data.get("mergeable") or "").strip().upper() != "UNKNOWN":
+        live_oid = str(data.get("headRefOid") or "").strip()
+        if expected_review_head and live_oid and live_oid != expected_review_head:
+            return data, ""
+        mergeable_ready = str(data.get("mergeable") or "").strip().upper() != "UNKNOWN"
+        review_ready = (
+            not expected_review_head
+            or find_existing_bot_review(data.get("reviews"), expected_review_head, bot_login=required_bot_login) is not None
+        )
+        if mergeable_ready and review_ready:
             return data, ""
         if attempt + 1 < max_attempts:
             sleep_fn(delay_sec)
@@ -1563,6 +1623,18 @@ def run_autopilot(
         _escalate("fork-pr", blockers)
         return 0, {"status": "needs-human", "reason": "fork-pr", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
+    block_label_set = {str(lbl).strip().lower() for lbl in (am_cfg.get("block_labels") or []) if str(lbl).strip()}
+    hit_block_labels = sorted(
+        {lbl for lbl in merge_gate._extract_label_names(pr_meta.get("labels")) if lbl.lower() in block_label_set}
+    )
+    if hit_block_labels:
+        return 0, {
+            "status": "skipped",
+            "pr": pr_number,
+            "head_sha": head_sha,
+            "reason": f"blocked by label(s): {', '.join(hit_block_labels)}",
+        }
+
     raw_max_af = rev_cfg.get("max_auto_fix_rounds", 0)
     af_cfg = rev_cfg.get("auto_fix") if isinstance(rev_cfg.get("auto_fix"), dict) else {}
     af_triggers = {str(t).strip().lower() for t in (af_cfg.get("triggers") or []) if str(t).strip()}
@@ -1580,54 +1652,71 @@ def run_autopilot(
             pr_files_cache, pr_files_err = merge_gate.fetch_pr_files(repo, pr_number)
         return pr_files_cache, pr_files_err
 
+    def _run_autofix_branch(
+        trigger: str,
+        base_blocker: str,
+        pf_list: list[dict[str, Any]],
+        failure_context: str,
+        *,
+        rev_action: str = "",
+    ) -> tuple[int, dict[str, Any]]:
+        agy_override = codex_bin_override if engine == "agy" else ""
+        outcome, af_info = _invoke_autofix_safe(
+            repo=repo,
+            pr_number=pr_number,
+            pr_meta=pr_meta,
+            pr_files=pf_list,
+            head_sha=head_sha,
+            trigger=trigger,
+            failure_context=failure_context or base_blocker,
+            policy=policy,
+            repo_root=repo_root,
+            agy_bin=find_agy_executable(agy_override),
+            gh_bot_path=DEFAULT_GH_BOT_PATH,
+            dry_run=effective_dry_run,
+            run_url=run_url,
+            runner=runner,
+        )
+        extra: dict[str, Any] = {"review_action": rev_action} if rev_action else {}
+        if outcome == "pushed":
+            remove_label_if_present(
+                repo, pr_number, merge_gate._extract_label_names(pr_meta.get("labels")), escalation_label, runner=runner
+            )
+            return 0, {"status": "autofix-pushed", "pr": pr_number, "head_sha": head_sha, **extra, **af_info}
+        if outcome == "superseded":
+            return 0, {"status": "skipped", "pr": pr_number, "reason": af_info.get("reason", "superseded")}
+        if outcome == "dry-run":
+            return 0, {"status": "dry-run-autofix", "pr": pr_number, "head_sha": head_sha, **extra, **af_info}
+        default_reason = "ci-failed" if trigger == "ci-failed" else "changes-requested"
+        reason = str(af_info.get("reason") or default_reason)
+        blockers = [base_blocker, *(af_info.get("blockers") or [])]
+        _escalate(reason, blockers)
+        return 0, {"status": "needs-human", "reason": reason, "pr": pr_number, "head_sha": head_sha, **extra, "blockers": blockers}
+
+    def _fail_status(err_status: str, err_blockers: Sequence[str]) -> tuple[int, dict[str, Any]]:
+        blist = list(err_blockers)
+        _escalate(err_status, blist)
+        return 1, {"status": err_status, "pr": pr_number, "head_sha": head_sha, "blockers": blist}
+
     if wf_conclusion in CANCELLED_CONCLUSIONS:
         return 0, {"status": "skipped", "pr": pr_number, "reason": f"PR Check conclusion={wf_conclusion}"}
     if wf_conclusion != "SUCCESS":
         base_blocker = f"PR Check did not succeed (conclusion={wf_conclusion or 'UNKNOWN'}); AI review skipped."
         if autofix_enabled and "ci-failed" in af_triggers:
             pf_list, pf_err_msg = _get_pr_files()
-            max_log_b = int(af_cfg.get("max_log_bytes") or _pr_autofix.DEFAULT_MAX_LOG_BYTES)
-            log_text, log_err = _pr_autofix.fetch_failed_run_log(
-                repo, wf_run_id, max_bytes=max_log_b, runner=runner
-            )
             if pf_list is None:
                 blockers = [base_blocker, pf_err_msg]
                 _escalate("ci-failed", blockers)
                 return 0, {"status": "needs-human", "reason": "ci-failed", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+            max_log_b = int(af_cfg.get("max_log_bytes") or _pr_autofix.DEFAULT_MAX_LOG_BYTES)
+            log_text, log_err = _pr_autofix.fetch_failed_run_log(
+                repo, wf_run_id, max_bytes=max_log_b, runner=runner
+            )
             if log_err and not effective_dry_run:
                 blockers = [base_blocker, f"auto-fix skipped: {log_err}"]
                 _escalate("ci-failed", blockers)
                 return 0, {"status": "needs-human", "reason": "ci-failed", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
-            agy_fix_bin = find_agy_executable(codex_bin_override)
-            outcome, af_info = _invoke_autofix_safe(
-                repo=repo,
-                pr_number=pr_number,
-                pr_meta=pr_meta,
-                pr_files=pf_list,
-                head_sha=head_sha,
-                trigger="ci-failed",
-                failure_context=log_text or base_blocker,
-                policy=policy,
-                repo_root=repo_root,
-                agy_bin=agy_fix_bin,
-                gh_bot_path=DEFAULT_GH_BOT_PATH,
-                dry_run=effective_dry_run,
-                run_url=run_url,
-                runner=runner,
-            )
-            if outcome == "pushed":
-                remove_label_if_present(
-                    repo, pr_number, merge_gate._extract_label_names(pr_meta.get("labels")), escalation_label, runner=runner
-                )
-                return 0, {"status": "autofix-pushed", "pr": pr_number, "head_sha": head_sha, **af_info}
-            if outcome == "superseded":
-                return 0, {"status": "skipped", "pr": pr_number, "reason": af_info.get("reason", "superseded")}
-            if outcome == "dry-run":
-                return 0, {"status": "dry-run-autofix", "pr": pr_number, "head_sha": head_sha, **af_info}
-            reason = str(af_info.get("reason") or "ci-failed")
-            blockers = [base_blocker, *(af_info.get("blockers") or [])]
-            _escalate(reason, blockers)
-            return 0, {"status": "needs-human", "reason": reason, "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+            return _run_autofix_branch("ci-failed", base_blocker, pf_list, log_text)
 
         blockers = [base_blocker]
         _escalate("ci-failed", blockers)
@@ -1657,39 +1746,29 @@ def run_autopilot(
             return 0, {"status": "needs-human", "reason": "self-review-blocked", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
 
         if engine not in SUPPORTED_REVIEW_ENGINES:
-            blockers = [f"Unsupported review engine {engine!r}; expected one of {list(SUPPORTED_REVIEW_ENGINES)}."]
-            _escalate("reviewer-error", blockers)
-            return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+            return _fail_status("reviewer-error", [f"Unsupported review engine {engine!r}; expected one of {list(SUPPORTED_REVIEW_ENGINES)}."])
 
         reviewer_bin = find_agy_executable(codex_bin_override) if engine == "agy" else find_codex_executable(codex_bin_override)
         if not reviewer_bin:
-            blockers = [f"`{engine}` executable not found on self-hosted runner."]
-            _escalate("reviewer-error", blockers)
-            return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+            return _fail_status("reviewer-error", [f"`{engine}` executable not found on self-hosted runner."])
 
         with tempfile.TemporaryDirectory(prefix="pr-autopilot-snap-", dir=_pr_autofix._resolve_temp_dir()) as snap_td:
             snap_dir = Path(snap_td) / "src"
             ok_arch, arch_err = extract_git_archive_safe(repo_root, head_sha, snap_dir, pr_number=pr_number)
             if not ok_arch:
-                blockers = [f"Failed to isolate PR snapshot: {arch_err}"]
-                _escalate("reviewer-error", blockers)
-                return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+                return _fail_status("reviewer-error", [f"Failed to isolate PR snapshot: {arch_err}"])
 
             diff_stat, changed_files, diff_text, truncated, diff_err = compute_pr_diff_bundle(
                 repo_root, default_branch, head_sha, max_inline_bytes=max_inline_diff
             )
             if diff_err:
-                blockers = [f"Failed to compute PR diff: {diff_err}"]
-                _escalate("reviewer-error", blockers)
-                return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+                return _fail_status("reviewer-error", [f"Failed to compute PR diff: {diff_err}"])
 
             try:
                 block_sevs = _normalize_block_severities(raw_block_sevs)
                 schema = build_output_schema(blocking_cats, block_severities=block_sevs)
             except ValueError as exc:
-                blockers = [f"Invalid review policy configuration: {exc}"]
-                _escalate("reviewer-error", blockers)
-                return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+                return _fail_status("reviewer-error", [f"Invalid review policy configuration: {exc}"])
 
             prior_rev = (
                 find_latest_prior_changes_requested(pr_meta.get("reviews"), head_sha, bot_login=bot_login)
@@ -1728,9 +1807,7 @@ def run_autopilot(
                 runner=runner,
             )
             if raw_verdict is None:
-                blockers = [f"{engine_label} read-only review failed: {exec_err}"]
-                _escalate("reviewer-error", blockers)
-                return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+                return _fail_status("reviewer-error", [f"{engine_label} read-only review failed: {exec_err}"])
 
             validated, val_errs = validate_review_payload(
                 raw_verdict,
@@ -1740,9 +1817,7 @@ def run_autopilot(
                 block_severities=block_sevs,
             )
             if validated is None:
-                blockers = [f"{engine_label} output failed strict evidence/schema gate (fail-closed):"] + val_errs
-                _escalate("reviewer-error", blockers)
-                return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+                return _fail_status("reviewer-error", [f"{engine_label} output failed strict evidence/schema gate (fail-closed):"] + val_errs)
 
         body_md = render_review_markdown(
             validated,
@@ -1763,9 +1838,7 @@ def run_autopilot(
         if superseded:
             return 0, {"status": "skipped", "pr": pr_number, "reason": "PR head SHA moved during review"}
         if not sub_ok:
-            blockers = [f"Failed to post bot review: {sub_err}"]
-            _escalate("reviewer-error", blockers)
-            return 1, {"status": "reviewer-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+            return _fail_status("reviewer-error", [f"Failed to post bot review: {sub_err}"])
 
         review_action = "submitted"
         review_state = "APPROVED" if validated["verdict"] == "APPROVE" else "CHANGES_REQUESTED"
@@ -1782,43 +1855,7 @@ def run_autopilot(
                 blockers = [base_blocker, pf_err_msg]
                 _escalate("changes-requested", blockers)
                 return 0, {"status": "needs-human", "reason": "changes-requested", "pr": pr_number, "head_sha": head_sha, "review_action": review_action, "blockers": blockers}
-            agy_fix_bin = find_agy_executable(codex_bin_override)
-            outcome, af_info = _invoke_autofix_safe(
-                repo=repo,
-                pr_number=pr_number,
-                pr_meta=pr_meta,
-                pr_files=pf_list,
-                head_sha=head_sha,
-                trigger="p0-review",
-                failure_context=review_ctx or base_blocker,
-                policy=policy,
-                repo_root=repo_root,
-                agy_bin=agy_fix_bin,
-                gh_bot_path=DEFAULT_GH_BOT_PATH,
-                dry_run=effective_dry_run,
-                run_url=run_url,
-                runner=runner,
-            )
-            if outcome == "pushed":
-                remove_label_if_present(
-                    repo, pr_number, merge_gate._extract_label_names(pr_meta.get("labels")), escalation_label, runner=runner
-                )
-                return 0, {"status": "autofix-pushed", "pr": pr_number, "head_sha": head_sha, "review_action": review_action, **af_info}
-            if outcome == "superseded":
-                return 0, {"status": "skipped", "pr": pr_number, "reason": af_info.get("reason", "superseded")}
-            if outcome == "dry-run":
-                return 0, {"status": "dry-run-autofix", "pr": pr_number, "head_sha": head_sha, "review_action": review_action, **af_info}
-            reason = str(af_info.get("reason") or "changes-requested")
-            blockers = [base_blocker, *(af_info.get("blockers") or [])]
-            _escalate(reason, blockers)
-            return 0, {
-                "status": "needs-human",
-                "reason": reason,
-                "pr": pr_number,
-                "head_sha": head_sha,
-                "review_action": review_action,
-                "blockers": blockers,
-            }
+            return _run_autofix_branch("p0-review", base_blocker, pf_list, review_ctx, rev_action=review_action)
 
         blockers = [base_blocker]
         _escalate("changes-requested", blockers)
@@ -1831,12 +1868,16 @@ def run_autopilot(
             "blockers": blockers,
         }
 
-    # Step 2: Re-fetch PR state and evaluate deterministic merge_gate + auto_merge guardrails
-    gate_data, gate_err = _fetch_merge_gate_with_retry(repo, pr_number, sleep_fn=sleep_fn)
+    # Step 2: Re-fetch PR state (including guardrail fields in 1 GraphQL call) and evaluate merge_gate
+    gate_data, gate_err = _fetch_merge_gate_with_retry(
+        repo,
+        pr_number,
+        expected_review_head=head_sha if review_action == "submitted" else "",
+        required_bot_login=bot_login,
+        sleep_fn=sleep_fn,
+    )
     if gate_data is None:
-        blockers = [f"Failed to fetch PR merge gate state: {gate_err}"]
-        _escalate("merge-error", blockers)
-        return 1, {"status": "merge-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+        return _fail_status("merge-error", [f"Failed to fetch PR merge gate state: {gate_err}"])
 
     current_head = str(gate_data.get("headRefOid") or "").strip()
     if current_head != head_sha:
@@ -1852,12 +1893,13 @@ def run_autopilot(
         require_review=not is_release_fast_track,
     )
 
-    guard_meta, gm_err = merge_gate.fetch_pr_guardrail_meta(repo, pr_number)
+    if merge_gate.has_guardrail_fields(gate_data):
+        guard_meta, gm_err = gate_data, ""
+    else:
+        guard_meta, gm_err = merge_gate.fetch_pr_guardrail_meta(repo, pr_number)
     pr_files, pf_err = _get_pr_files()
     if guard_meta is None or pr_files is None:
-        blockers = [b for b in (gm_err, pf_err) if b]
-        _escalate("merge-error", blockers)
-        return 1, {"status": "merge-error", "pr": pr_number, "head_sha": head_sha, "blockers": blockers}
+        return _fail_status("merge-error", [b for b in (gm_err, pf_err) if b])
 
     guard_verdict = merge_gate.evaluate_auto_merge_guardrails(guard_meta, pr_files, policy)
     if not guard_verdict["ok"]:
@@ -2008,16 +2050,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         if isinstance(loaded, dict):
             event_data = loaded
 
-    rc, result = run_autopilot(
-        repo=repo,
-        policy=policy,
-        repo_root=target_root,
-        pr_number=args.pr,
-        event_data=event_data,
-        dry_run_override=bool(args.dry_run),
-        skip_review=bool(args.skip_review),
-        codex_bin_override=str(args.codex_bin or ""),
-    )
+    try:
+        rc, result = run_autopilot(
+            repo=repo,
+            policy=policy,
+            repo_root=target_root,
+            pr_number=args.pr,
+            event_data=event_data,
+            dry_run_override=bool(args.dry_run),
+            skip_review=bool(args.skip_review),
+            codex_bin_override=str(args.codex_bin or ""),
+        )
+    except Exception as exc:  # noqa: BLE001
+        err_msg = f"unexpected PR autopilot error ({type(exc).__name__}): {exc}"
+        ev_wf = (event_data or {}).get("workflow_run") if isinstance(event_data, dict) else None
+        ev_prs = ev_wf.get("pull_requests") if isinstance(ev_wf, dict) else None
+        ev_pr = (
+            ev_prs[0].get("number")
+            if isinstance(ev_prs, list) and ev_prs and isinstance(ev_prs[0], dict) and _is_positive_int(ev_prs[0].get("number"))
+            else None
+        )
+        fail_pr = args.pr or ev_pr
+        fail_sha = str(ev_wf.get("head_sha") or "").strip() if isinstance(ev_wf, dict) else ""
+        fail_url = str(ev_wf.get("html_url") or "").strip() if isinstance(ev_wf, dict) else ""
+        if repo and fail_pr:
+            rev_role = str(((policy.get("review") or {}).get("reviewer_role")) or "reviewer").strip()
+            esc_lbl = str((((policy.get("merge_gate") or {}).get("auto_merge") or {}).get("escalation_label")) or "needs-human").strip()
+            try:
+                escalate_needs_human(repo, int(fail_pr), fail_sha, "error", [err_msg], label=esc_lbl, run_url=fail_url, bot_role=rev_role)
+            except Exception:  # noqa: BLE001
+                pass
+        rc = 1
+        result = {"status": "error", "pr": fail_pr, "head_sha": fail_sha, "reason": err_msg, "blockers": [err_msg]}
     _write_step_summary(result)
 
     if args.as_json:

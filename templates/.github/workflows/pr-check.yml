@@ -67,7 +67,6 @@ jobs:
             --stage pr-check \
             --policy .autopilot/policy.json \
             --linux-result "${VERIFY_RES}" \
-            --win-result "${VERIFY_RES}" \
             --non-blocking
 
       - name: Enforce required PR checks

@@ -9,7 +9,7 @@
 2. `apply`：始终在 `%TEMP%` 隔离 detached 临时工作树与独立事务引用命名空间 `refs/autopilot-release-tx/<tx_id>/*`
    内构建提交链与附注 Tag 对象（绝不提前移动本地分支或写入共享 `refs/tags/*`）；严格按 3 文件白名单
    `{VERSION, README.md, CHANGELOG.md}` 原子写盘（UTF-8 无 BOM、纯 LF，`README.md` 仅允许前 10 行版本徽标单行变化），
-   为每个待发布提交的精确文件树逐一绑定执行三项离线强制校验（生产 CLI 无任何跳检开关）；
+   为每个待发布提交的精确文件树逐一绑定执行 `policy.json` 配置的 `release.verify_scripts` 离线校验（生产 CLI 无任何跳检开关）；
    `--push` 模式先确认远端 `origin/<branch>` 精确基线 OID、双重校验待推区间与每提交树不变量后执行非 force
    `git push --atomic`，异常/响应丢失时只读 `git ls-remote` 核对远端收敛态，确定失败按精确 OID 零残留清理。
 """
@@ -314,9 +314,12 @@ def _run_git_bytes(
             cwd=str(cwd) if cwd is not None else None,
             input=input_bytes,
             capture_output=True,
+            timeout=180,
             check=False,
             env=_git_env(),
         )
+    except subprocess.TimeoutExpired as exc:
+        raise ReleaseSyncError(f"git 命令执行超时 ({exc.timeout}s): {' '.join(cmd)}") from exc
     except OSError as exc:
         raise ReleaseSyncError(f"无法执行 git 命令 {' '.join(cmd)}: {exc}") from exc
     if check and proc.returncode != 0:
@@ -1558,15 +1561,21 @@ def _run_mandatory_checks(repo_root: Path, _step: PlannedRelease | None = None) 
     executed: list[str] = []
     for rel in expected_scripts:
         script_path = _ensure_repo_regular_file(repo_root, rel)
-        proc = subprocess.run(
-            [sys.executable, "-X", "utf8", "-B", str(script_path)],
-            cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-X", "utf8", "-B", str(script_path)],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=300,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ReleaseSyncError(f"本地强制校验超时 ({exc.timeout}s): {rel}") from exc
+        except OSError as exc:
+            raise ReleaseSyncError(f"无法启动本地强制校验 {rel}: {exc}") from exc
         if proc.returncode != 0:
             tail_err = (proc.stderr or "").strip()[-1200:]
             tail_out = (proc.stdout or "").strip()[-1200:]

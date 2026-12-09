@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Callable, Sequence
+import urllib.parse
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -32,7 +33,6 @@ import merge_gate  # noqa: E402
 
 DEFAULT_AUTOFIX_TIMEOUT_SEC = 480
 DEFAULT_VERIFY_TIMEOUT_SEC = 180
-DEFAULT_DEV_CHECK_TIMEOUT_SEC = DEFAULT_VERIFY_TIMEOUT_SEC
 DEFAULT_REVIEWER_BOT = "pr-reviewer[bot]"
 DEFAULT_CODER_BOT = "pr-coder[bot]"
 DEFAULT_GIT_FETCH_TIMEOUT_SEC = 120
@@ -304,7 +304,7 @@ def inspect_fix_workspace(
             if b"\r\n" in data:
                 errors.append(f"CRLF line endings introduced in {norm}")
 
-    raw_diff = runner(["git", "-C", str(fix_dir), "diff", "--raw"], timeout=30)
+    raw_diff = runner(["git", "-C", str(fix_dir), "diff", "HEAD", "--raw"], timeout=30)
     if raw_diff.returncode != 0:
         errors.append("git diff --raw failed in fix workspace")
     else:
@@ -429,7 +429,8 @@ def _fetch_remote_branch_sha(
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]],
 ) -> tuple[str | None, str]:
-    proc = runner(["gh", "api", f"repos/{repo}/git/ref/heads/{head_branch}"], timeout=20)
+    encoded_branch = urllib.parse.quote(head_branch, safe="/")
+    proc = runner(["gh", "api", f"repos/{repo}/git/ref/heads/{encoded_branch}"], timeout=20)
     if proc.returncode != 0:
         return None, (proc.stderr or proc.stdout or "").strip()[-200:]
     try:
@@ -642,7 +643,7 @@ def attempt_bounded_autofix(
     # Fetch exact PR head ref into trusted runner repo first, then clone locally so fix_dir stays token-free.
     fetch_proc, fetch_err = _run_cmd_safe(
         runner,
-        ["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", f"refs/heads/{head_branch}:refs/remotes/origin/{head_branch}"],
+        ["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", f"+refs/heads/{head_branch}:refs/remotes/origin/{head_branch}"],
         label=f"git fetch `{head_branch}`",
         timeout=DEFAULT_GIT_FETCH_TIMEOUT_SEC,
     )
@@ -799,9 +800,13 @@ def attempt_bounded_autofix(
                         f"tail: {tail}",
                     ],
                 }
-            # Remove any stray __pycache__ created outside -B just in case before staging
-            for pc in list(fix_dir.rglob("__pycache__")):
-                shutil.rmtree(pc, ignore_errors=True)
+            # Remove stray __pycache__ directories without descending into VCS/dependency trees
+            prune_dirs = frozenset({".git", ".venv", "venv", "node_modules"})
+            for dirpath, dirnames, _filenames in os.walk(fix_dir):
+                if "__pycache__" in dirnames:
+                    shutil.rmtree(Path(dirpath) / "__pycache__", ignore_errors=True)
+                    dirnames.remove("__pycache__")
+                dirnames[:] = [d for d in dirnames if d not in prune_dirs]
 
         # Ensure PR head SHA has not moved before claiming the round and pushing
         live_oid, ref_err = _fetch_remote_branch_sha(repo, head_branch, runner=runner)
