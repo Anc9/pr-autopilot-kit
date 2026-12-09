@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-09
+
+### Features
+- 新增可配置的自动发版打标开关 **`release.create_tags`（默认 `true`，向后兼容）**，支持下游仓库在自动归档 PR 时仅原子更新 `VERSION`、`CHANGELOG.md` 与 `README.md` 头部版本徽标而不创建/推送 Git Tag：
+  - `scripts/release_sync.py` 新增 `resolve_create_tags()`（按 `policy_path` → `AUTOPILOT_POLICY_PATH` → `.autopilot/policy.json` 读取，默认 `True`，非布尔值或损坏策略 JSON fail-closed 报错）以及 `plan` / `apply` 子命令的 `--no-tags` 参数；关闭后跳过 `VERSION` 与最新 Git Tag 的漂移/祖先链校验与远端 Tag 冲突检测，不调用 annotated tag 创建逻辑，`git push --atomic` 仅推送 `refs/heads/<branch>` 并在推后执行 `git fetch --no-tags` 同步（commit 信息仍保留 `chore(release): vX.Y.Z`）。
+  - `scripts/ci/auto_release_changelog.py` 对 `release.create_tags` 做严格布尔校验，为 `false` 时向 `release_sync.py apply` 显式透传 `--no-tags`，返回 JSON 附带 `create_tags`，并在无 Tag 时将 Step Summary 渲染为 `(no tag)` 与 `v<version>`。
+  - `scripts/ci/pr_status_card.py` 在 `rel.tag` 为空时按 `v<version>` 回退，保留顶部状态摘要中的 `(vX.Y.Z)` 版本展示。
+  - `.autopilot/policy.json`（保持 `true` 以供下游钉选 Tag 拉取）、`config/policy.example.json` 与 `README.md` 同步补充字段与说明；`tests/test_autopilot_kit.py` 新增 `test_release_create_tags_disabled_skips_tag_check_and_push` 回归单测。
+
 ## [1.6.0] - 2026-12-09
 
 ### Features

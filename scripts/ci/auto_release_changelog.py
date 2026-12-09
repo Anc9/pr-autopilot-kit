@@ -428,6 +428,10 @@ def run_auto_release(
     if not isinstance(rel_cfg, dict):
         return 1, {"ok": False, "status": "error", "reason": "policy.release must be a JSON object"}
     strategy = str(rel_cfg.get("strategy") or "").strip()
+    raw_create_tags = rel_cfg.get("create_tags", True)
+    if not isinstance(raw_create_tags, bool):
+        return 1, {"ok": False, "status": "error", "reason": f"invalid release.create_tags: {raw_create_tags!r} (expected boolean)"}
+    create_tags = raw_create_tags
 
     specs: list[dict[str, Any]] = []
     catchup_mode = False
@@ -581,6 +585,8 @@ def run_auto_release(
             str(prs_json_path),
             "--skip-archived",
         ]
+        if not create_tags:
+            cmd.append("--no-tags")
         if dry_run or not push:
             cmd.append("--dry-run")
         else:
@@ -636,6 +642,7 @@ def run_auto_release(
         "ok": trigger_rej is None,
         "status": "partial-error" if trigger_rej is not None else status,
         "prs": [s["pr"] for s in specs],
+        "create_tags": create_tags,
         "version": (parsed_out or {}).get("version"),
         "tag": (parsed_out or {}).get("tag"),
         "pushed": bool((parsed_out or {}).get("pushed", False)),
@@ -666,7 +673,9 @@ def _write_step_summary(result: dict[str, Any]) -> None:
         f"- **Status**: `{result.get('status', 'unknown')}`",
     ]
     if result.get("version"):
-        lines.append(f"- **Latest Version**: `{result['version']}` (tag `{result.get('tag') or ''}`)")
+        tag_val = str(result.get("tag") or "").strip()
+        tag_note = f" (tag `{tag_val}`)" if tag_val else " (no tag)"
+        lines.append(f"- **Latest Version**: `{result['version']}`{tag_note}")
     if result.get("pushed"):
         lines.append("- **Pushed**: `true` (atomic fast-forward, non-force)")
     if result.get("reason"):
@@ -675,7 +684,8 @@ def _write_step_summary(result: dict[str, Any]) -> None:
     if rels:
         lines.append("- **Archived Releases**:")
         for r in rels:
-            lines.append(f"  - PR `#{r.get('pr')}` -> `{r.get('tag')}` (`{r.get('date')}`)")
+            label = r.get("tag") or (f"v{r['version']}" if r.get("version") else "")
+            lines.append(f"  - PR `#{r.get('pr')}` -> `{label}` (`{r.get('date')}`)")
     rejs = result.get("rejected_prs") or []
     if rejs:
         lines.append("- **Rejected / Unarchived PRs** (fix title/body or add `skip-release`):")

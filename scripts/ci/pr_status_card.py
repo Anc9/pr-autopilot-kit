@@ -558,7 +558,8 @@ def apply_release_sync(state: dict[str, Any], pr_number: int, result: dict[str, 
         rej = next((r for r in (result.get("rejected_prs") or []) if isinstance(r, dict) and r.get("pr") == int(pr_number)), None)
         status, reason = str(result.get("status") or "").strip().lower(), str(result.get("reason") or "").strip()
         if rel is not None:
-            tag = _tok(rel.get("tag") or rel.get("version") or "released", 32)
+            raw_ver = str(rel.get("version") or "").strip()
+            tag = _tok(rel.get("tag") or (f"v{raw_ver}" if raw_ver else "released"), 32)
             date_s = _tok(rel.get("date") or "", 16)
             if status == "dry-run":
                 _set(state, "release_sync", "warn", "dry-run", f"计划归档 {tag}（未推送）", sub=f"dry {tag}", meta=tag, rid=run_id, url=run_url, ts=ts)

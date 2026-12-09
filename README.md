@@ -4,7 +4,7 @@
 
 **面向多 Agent 协作的通用、Fail-Closed 无人值守 GitHub PR 闭环套件**
 
-当前版本：[VERSION](VERSION)（`1.6.0`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
+当前版本：[VERSION](VERSION)（`1.7.0`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
 
 [![CI](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -120,6 +120,7 @@ python -X utf8 -B "$KIT_DIR/scripts/ci/auto_release_changelog.py" \
 | `merge_gate.auto_merge.fast_track_version_sync` | `{"enabled": false, "required_files": [], "allowed_companion_files": ["README.md"]}` | 显式开启后，仅更新声明的纯数据版本钉选文件（如 `.autopilot/kit-version.json`、`KIT_VERSION`，拒绝脚本/workflow/受保护路径与删除重命名）及可选纯文档伴随文件时，走 `version-sync-fast-track` 跳过 AI 审阅 |
 | `merge_gate.auto_merge.protected_paths` | `[".github/workflows/", ...]` | 触及后禁止自动修复与自动合入的受保护路径前缀 |
 | `release.verify_scripts` | `[]` | 自动发版推送前在隔离工作树中执行的校验脚本列表 |
+| `release.create_tags` | `true` | 是否在自动归档发版时校验、创建并推送 `vX.Y.Z` annotated Git Tag；设为 `false` 时仅原子更新 `VERSION`、`CHANGELOG.md` 与 `README.md` 头部版本徽标 |
 
 ### Step 3 · 在仓外配置双 GitHub App 凭据
 

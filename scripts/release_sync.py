@@ -176,15 +176,44 @@ class ReleasePlan:
     changelog_fragment: str
 
 
-def _resolve_mandatory_check_scripts(repo_root: Path | None, policy_path: Path | None = None) -> tuple[str, ...]:
-    """按 `policy_path` → `AUTOPILOT_POLICY_PATH` → `.autopilot/policy.json` 读取 `release.verify_scripts`。"""
+def _iter_policy_candidates(repo_root: Path | None, policy_path: Path | None = None) -> list[Path]:
     candidates: list[Path] = []
     for raw_p in (policy_path, Path(env) if (env := str(os.environ.get("AUTOPILOT_POLICY_PATH") or "").strip()) else None):
         if raw_p is not None and (raw_p.is_absolute() or repo_root is not None):
             candidates.append(raw_p if raw_p.is_absolute() else repo_root / raw_p)  # type: ignore[operator]
     if repo_root is not None:
         candidates.append(repo_root / ".autopilot" / "policy.json")
-    for pol_path in candidates:
+    return candidates
+
+
+def resolve_create_tags(repo_root: Path | None, policy_path: Path | None = None) -> bool:
+    """按 `policy_path` → `AUTOPILOT_POLICY_PATH` → `.autopilot/policy.json` 读取 `release.create_tags`（默认 True）。"""
+    for pol_path in _iter_policy_candidates(repo_root, policy_path):
+        if not pol_path.is_file():
+            continue
+        try:
+            pol = json.loads(pol_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ReleaseSyncError(f"无法解析策略文件 {pol_path}: {exc}") from exc
+        if not isinstance(pol, dict):
+            raise ReleaseSyncError(f"策略文件根节点必须为 JSON 对象: {pol_path}")
+        rel = pol.get("release")
+        if rel is None:
+            return True
+        if not isinstance(rel, dict):
+            raise ReleaseSyncError(f"策略文件 release 字段必须为 JSON 对象: {pol_path}")
+        if "create_tags" not in rel:
+            return True
+        val = rel["create_tags"]
+        if not isinstance(val, bool):
+            raise ReleaseSyncError(f"非法 release.create_tags 值: {val!r}（期望布尔值 true/false）")
+        return val
+    return True
+
+
+def _resolve_mandatory_check_scripts(repo_root: Path | None, policy_path: Path | None = None) -> tuple[str, ...]:
+    """按 `policy_path` → `AUTOPILOT_POLICY_PATH` → `.autopilot/policy.json` 读取 `release.verify_scripts`。"""
+    for pol_path in _iter_policy_candidates(repo_root, policy_path):
         if not pol_path.is_file():
             continue
         try:
@@ -431,7 +460,7 @@ def _parse_release_tag(tag: str) -> tuple[int, int, int] | None:
     return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
-def inspect_baseline(repo_root: Path, *, allow_tag_gap: bool = False) -> BaselineState:
+def inspect_baseline(repo_root: Path, *, allow_tag_gap: bool = False, create_tags: bool = True) -> BaselineState:
     _, ver_text = _read_lf(repo_root, "VERSION")
     base_ver = ver_text.strip()
     base_tuple = parse_semver(base_ver)
@@ -443,6 +472,8 @@ def inspect_baseline(repo_root: Path, *, allow_tag_gap: bool = False) -> Baselin
     cl_info = parse_changelog_structure(cl_text)
     if cl_info.top_version != base_ver:
         raise ReleaseSyncError(f"CHANGELOG.md 顶部正式版本节 ({cl_info.top_version!r}) 与 VERSION ({base_ver!r}) 不一致")
+    if not create_tags:
+        return BaselineState(base_ver, base_tuple, None, None, frozenset(), False, readme_bytes, readme_text, badge_line, cl_text, cl_info)
     tags = [t.strip() for t in _git(["tag", "-l"], cwd=repo_root).stdout.splitlines() if t.strip()]
     parsed_tags = [(vt, t) for t in tags if (vt := _parse_release_tag(t)) is not None]
     latest_tuple, latest_tag = max(parsed_tags) if parsed_tags else (None, None)
@@ -651,11 +682,11 @@ def apply_readme_version_update(readme_text: str, new_version: str) -> tuple[str
     return new_text, expected_line
 
 
-def build_release_plan(repo_root: Path, pr_specs: Sequence[PRSpec], *, default_date: str, allow_tag_gap: bool = False, skip_archived: bool = False) -> ReleasePlan:
+def build_release_plan(repo_root: Path, pr_specs: Sequence[PRSpec], *, default_date: str, allow_tag_gap: bool = False, skip_archived: bool = False, create_tags: bool = True) -> ReleasePlan:
     if not pr_specs:
         raise ReleaseSyncError("至少需要提供 1 个业务 PR 才能生成发版计划")
     def_date = validate_date_str(default_date)
-    baseline = inspect_baseline(repo_root, allow_tag_gap=allow_tag_gap)
+    baseline = inspect_baseline(repo_root, allow_tag_gap=allow_tag_gap, create_tags=create_tags)
     seen: set[int] = set()
     skipped: list[dict[str, Any]] = []
     active: list[PRSpec] = []
@@ -686,10 +717,11 @@ def build_release_plan(repo_root: Path, pr_specs: Sequence[PRSpec], *, default_d
         if not summary:
             raise ReleaseSyncError(f"PR #{spec.pr} 摘要不能为空")
         nxt = (cur[0], cur[1] + 1, 0) if pt.bump == "minor" else (cur[0], cur[1], cur[2] + 1)
-        ver, tag = f"{nxt[0]}.{nxt[1]}.{nxt[2]}", f"v{nxt[0]}.{nxt[1]}.{nxt[2]}"
-        if ver in baseline.changelog_info.existing_versions or tag in baseline.all_tags:
-            raise ReleaseSyncError(f"目标版本或 Tag 已存在: {tag}")
-        if baseline.latest_tag_tuple is not None and nxt <= baseline.latest_tag_tuple:
+        ver = f"{nxt[0]}.{nxt[1]}.{nxt[2]}"
+        tag = f"v{ver}" if create_tags else ""
+        if ver in baseline.changelog_info.existing_versions or (create_tags and tag in baseline.all_tags):
+            raise ReleaseSyncError(f"目标版本或 Tag 已存在: {tag or ver}")
+        if create_tags and baseline.latest_tag_tuple is not None and nxt <= baseline.latest_tag_tuple:
             raise ReleaseSyncError(f"新版本 {ver} 不大于现有最新 Tag {baseline.latest_tag}")
         snip_lines = [f"## [{ver}] - {entry_date}", "", f"> **PR #{spec.pr}**（`{pt.type_scope_label}`）：{summary}"]
         for k in CANONICAL_SECTION_ORDER:
@@ -789,6 +821,7 @@ def _execute_apply(
     dry_run: bool,
     push: bool,
     allow_detached: bool,
+    create_tags: bool | None = None,
     _check_runner: Callable[[Path, PlannedRelease], Sequence[str]] | None = None,
     _tag_creator: Callable[..., str] | None = None,
     _push_runner: Callable[[Path, Sequence[str]], subprocess.CompletedProcess[str]] | None = None,
@@ -837,11 +870,12 @@ def _execute_apply(
         parent_tmp = Path(tempfile.mkdtemp(prefix="autopilot_release_wt_", dir=tmp_base))
         wt_dir = parent_tmp / "worktree"
         _git(["-c", "core.autocrlf=false", "-c", "core.eol=lf", "worktree", "add", "--detach", str(wt_dir), base_oid], cwd=repo_root)
-        plan = build_release_plan(wt_dir, pr_specs, default_date=default_date, allow_tag_gap=allow_tag_gap, skip_archived=skip_archived)
+        eff_create_tags = resolve_create_tags(wt_dir) if create_tags is None else bool(create_tags)
+        plan = build_release_plan(wt_dir, pr_specs, default_date=default_date, allow_tag_gap=allow_tag_gap, skip_archived=skip_archived, create_tags=eff_create_tags)
         if not plan.releases:
-            return {"schema": SCHEMA_VERSION, "command": "apply", "ok": True, "noop": True, "dry_run": dry_run, "base_version": plan.baseline.version, "version": plan.baseline.version, "tag": plan.baseline.latest_tag or "", "commit_sha": base_oid, "pushed": False, "skipped_prs": list(plan.skipped_prs), "releases": []}
+            return {"schema": SCHEMA_VERSION, "command": "apply", "ok": True, "noop": True, "dry_run": dry_run, "create_tags": eff_create_tags, "base_version": plan.baseline.version, "version": plan.baseline.version, "tag": (plan.baseline.latest_tag or "") if eff_create_tags else "", "commit_sha": base_oid, "pushed": False, "skipped_prs": list(plan.skipped_prs), "releases": []}
 
-        if push:
+        if push and eff_create_tags:
             _, remote_tags = ls_fn(wt_dir, remote, branch)
             conflicts = [r.tag for r in plan.releases if r.tag in remote_tags]
             if conflicts:
@@ -852,36 +886,41 @@ def _execute_apply(
                     raise ReleaseSyncError(f"远端最新 Tag ({max(parsed_r)[1]}) 领先于基线 {plan.baseline.version}")
 
         if dry_run:
-            return {"schema": SCHEMA_VERSION, "command": "apply", "ok": True, "noop": False, "dry_run": True, "base_version": plan.baseline.version, "version": plan.final_version, "tag": plan.releases[-1].tag, "pushed": False, "files": list(ALLOWED_RELEASE_FILES), "checks_run": [], "checks_skipped": True, "skipped_prs": list(plan.skipped_prs), "releases": [{"pr": r.pr, "version": r.version, "tag": r.tag, "date": r.date, "bump": r.bump, "notes_source": r.notes_source} for r in plan.releases], "changelog_fragment": plan.changelog_fragment}
+            return {"schema": SCHEMA_VERSION, "command": "apply", "ok": True, "noop": False, "dry_run": True, "create_tags": eff_create_tags, "base_version": plan.baseline.version, "version": plan.final_version, "tag": plan.releases[-1].tag, "pushed": False, "files": list(ALLOWED_RELEASE_FILES), "checks_run": [], "checks_skipped": True, "skipped_prs": list(plan.skipped_prs), "releases": [{"pr": r.pr, "version": r.version, "tag": r.tag, "date": r.date, "bump": r.bump, "notes_source": r.notes_source} for r in plan.releases], "changelog_fragment": plan.changelog_fragment}
 
         prev_readme = plan.baseline.readme_bytes
         id_args = _git_identity_args(wt_dir)
         lf_cfg = ["-c", "core.autocrlf=false", "-c", "core.eol=lf"]
         for step in plan.releases:
+            label = step.tag or f"v{step.version}"
             for rel, data in (("VERSION", step.step_version_bytes), ("README.md", step.step_readme_bytes), ("CHANGELOG.md", step.step_changelog_bytes)):
                 _atomic_write(wt_dir / rel, data)
             _assert_triplet_invariants(wt_dir, prev_readme, plan.baseline.readme_badge_line)
             _git([*lf_cfg, "add", "--", *ALLOWED_RELEASE_FILES], cwd=wt_dir)
-            pre_tree = _validate_oid(_git(["write-tree"], cwd=wt_dir).stdout, f"pre-tree {step.tag}")
+            pre_tree = _validate_oid(_git(["write-tree"], cwd=wt_dir).stdout, f"pre-tree {label}")
             expected = _resolve_mandatory_check_scripts(wt_dir)
             ran = list(check_fn(wt_dir, step))
             if tuple(ran) != expected:
-                raise ReleaseSyncError(f"版本 {step.tag} 校验列表不匹配: {ran} != {list(expected)}")
+                raise ReleaseSyncError(f"版本 {label} 校验列表不匹配: {ran} != {list(expected)}")
             _assert_triplet_invariants(wt_dir, prev_readme, plan.baseline.readme_badge_line)
             _git([*lf_cfg, "add", "--", *ALLOWED_RELEASE_FILES], cwd=wt_dir)
-            if _validate_oid(_git(["write-tree"], cwd=wt_dir).stdout, f"post-tree {step.tag}") != pre_tree:
-                raise ReleaseSyncError(f"版本 {step.tag} 校验期间工作树发生漂移")
-            _git([*id_args, *lf_cfg, "commit", "-m", f"chore(release): {step.tag}"], cwd=wt_dir)
-            c_sha = _validate_oid(_git(["rev-parse", "HEAD"], cwd=wt_dir).stdout, f"commit {step.tag}")
-            if _validate_oid(_git(["rev-parse", "HEAD^{tree}"], cwd=wt_dir).stdout, f"tree {step.tag}") != pre_tree:
-                raise ReleaseSyncError(f"版本 {step.tag} 提交树与校验通过树不一致")
+            if _validate_oid(_git(["write-tree"], cwd=wt_dir).stdout, f"post-tree {label}") != pre_tree:
+                raise ReleaseSyncError(f"版本 {label} 校验期间工作树发生漂移")
+            _git([*id_args, *lf_cfg, "commit", "-m", f"chore(release): {label}"], cwd=wt_dir)
+            c_sha = _validate_oid(_git(["rev-parse", "HEAD"], cwd=wt_dir).stdout, f"commit {label}")
+            if _validate_oid(_git(["rev-parse", "HEAD^{tree}"], cwd=wt_dir).stdout, f"tree {label}") != pre_tree:
+                raise ReleaseSyncError(f"版本 {label} 提交树与校验通过树不一致")
             diff_names = {p.strip() for p in _git(["diff-tree", "--no-commit-id", "--name-only", "-r", c_sha], cwd=wt_dir).stdout.splitlines() if p.strip()}
             if not diff_names or not diff_names.issubset(ALLOWED_RELEASE_FILES_SET):
-                raise ReleaseSyncError(f"提交 {step.tag} 变更超出白名单: {sorted(diff_names)}")
-            t_sha = _validate_oid(tag_fn(wt_dir, commit_sha=c_sha, tag_name=step.tag, message=f"Release {step.tag} (PR #{step.pr})"), f"tag {step.tag}")
-            tx_tag = f"{tx_prefix}/tags/{step.tag}"
-            _git(["update-ref", tx_tag, t_sha, "0" * len(t_sha)], cwd=wt_dir)
-            tx_refs.append((tx_tag, t_sha))
+                raise ReleaseSyncError(f"提交 {label} 变更超出白名单: {sorted(diff_names)}")
+            if eff_create_tags:
+                t_sha = _validate_oid(tag_fn(wt_dir, commit_sha=c_sha, tag_name=step.tag, message=f"Release {step.tag} (PR #{step.pr})"), f"tag {step.tag}")
+                tx_tag = f"{tx_prefix}/tags/{step.tag}"
+                _git(["update-ref", tx_tag, t_sha, "0" * len(t_sha)], cwd=wt_dir)
+                tx_refs.append((tx_tag, t_sha))
+            else:
+                t_sha = ""
+                tx_tag = ""
             prev_readme = step.step_readme_bytes
             records.append({"pr": step.pr, "version": step.version, "tag": step.tag, "date": step.date, "bump": step.bump, "commit_sha": c_sha, "tree_sha": pre_tree, "tag_sha": t_sha, "checks_run": ran, "checks_passed": True, "tx_tag_ref": tx_tag})
 
@@ -890,7 +929,7 @@ def _execute_apply(
         _git(["update-ref", tx_head, final_sha, "0" * len(final_sha)], cwd=wt_dir)
         tx_refs.append((tx_head, final_sha))
         if push:
-            refspecs = [f"{tx_head}:refs/heads/{branch}", *(f"{r['tx_tag_ref']}:refs/tags/{r['tag']}" for r in records)]
+            refspecs = [f"{tx_head}:refs/heads/{branch}", *(f"{r['tx_tag_ref']}:refs/tags/{r['tag']}" for r in records if r.get("tx_tag_ref"))]
             if any(rs.startswith("+") for rs in refspecs):
                 raise ReleaseSyncError("禁止强制 refspec 推送")
             p_args = ["push", "--atomic", remote, *refspecs]
@@ -904,7 +943,7 @@ def _execute_apply(
                 pushed = True
             else:
                 r_heads, r_tags = ls_fn(wt_dir, remote, branch)
-                if r_heads.get(branch) == final_sha and all(r_tags.get(r["tag"]) == r["tag_sha"] for r in records):
+                if r_heads.get(branch) == final_sha and (not eff_create_tags or all(r_tags.get(r["tag"]) == r["tag_sha"] for r in records)):
                     pushed = reconciled = True
                 else:
                     raise ReleaseSyncError(f"原子快进推送失败（严禁 --force）: {err_txt}")
@@ -918,11 +957,11 @@ def _execute_apply(
             shutil.rmtree(parent_tmp, ignore_errors=True)
 
     if pushed:
-        _git(["fetch", remote, "--tags"], cwd=repo_root, check=False)
+        _git(["fetch", remote, "--tags"] if eff_create_tags else ["fetch", "--no-tags", remote], cwd=repo_root, check=False)
         _git(["merge", "--ff-only", records[-1]["commit_sha"]], cwd=repo_root, check=False)
     pub = [{k: v for k, v in r.items() if k != "tx_tag_ref"} for r in records]
     last = pub[-1]
-    return {"schema": SCHEMA_VERSION, "command": "apply", "ok": True, "noop": False, "dry_run": False, "base_version": plan.baseline.version, "version": last["version"], "tag": last["tag"], "commit_sha": last["commit_sha"], "tree_sha": last["tree_sha"], "tag_sha": last["tag_sha"], "pushed": pushed, "push_reconciled": reconciled, "remote": remote, "branch": branch, "files": list(ALLOWED_RELEASE_FILES), "checks_run": list(last["checks_run"]), "checks_skipped": False, "skipped_prs": list(plan.skipped_prs), "releases": pub}
+    return {"schema": SCHEMA_VERSION, "command": "apply", "ok": True, "noop": False, "dry_run": False, "create_tags": eff_create_tags, "base_version": plan.baseline.version, "version": last["version"], "tag": last["tag"], "commit_sha": last["commit_sha"], "tree_sha": last["tree_sha"], "tag_sha": last["tag_sha"], "pushed": pushed, "push_reconciled": reconciled, "remote": remote, "branch": branch, "files": list(ALLOWED_RELEASE_FILES), "checks_run": list(last["checks_run"]), "checks_skipped": False, "skipped_prs": list(plan.skipped_prs), "releases": pub}
 
 
 def _read_ext_text(path_str: str) -> str:
@@ -989,6 +1028,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--notes-file", default="")
         p.add_argument("--date", default="", help="YYYY-MM-DD（默认当天）")
         p.add_argument("--allow-tag-gap", action="store_true")
+        p.add_argument("--no-tags", action="store_true", help="跳过 Git Tag 校验、创建与推送，仅更新版本文件与 CHANGELOG（默认读取策略 release.create_tags）")
         p.add_argument("--skip-archived", action="store_true")
         if name == "apply":
             p.add_argument("--dry-run", action="store_true")
@@ -1012,11 +1052,13 @@ def _run_cli_internal(
     def_date = args.date.strip() if args.date else datetime.now().strftime("%Y-%m-%d")
     specs = _load_pr_specs(args)
     repo_dir = Path(args.repo_dir or ".")
+    create_tags_arg: bool | None = False if args.no_tags else None
     if args.command == "plan":
         root = _resolve_repo_root(repo_dir)
-        plan = build_release_plan(root, specs, default_date=def_date, allow_tag_gap=bool(args.allow_tag_gap), skip_archived=bool(args.skip_archived))
-        return 0, {"schema": SCHEMA_VERSION, "command": "plan", "ok": True, "noop": not plan.releases, "base_version": plan.baseline.version, "latest_tag": plan.baseline.latest_tag, "tag_gap": plan.baseline.tag_gap, "final_version": plan.final_version, "date": plan.date, "files": list(ALLOWED_RELEASE_FILES) if plan.releases else [], "skipped_prs": list(plan.skipped_prs), "releases": [{"pr": r.pr, "title": r.title, "type": r.cc_type, "scope": r.cc_scope, "summary": r.summary, "bump": r.bump, "version": r.version, "tag": r.tag, "date": r.date, "notes_source": r.notes_source, "sections": r.sections, "changelog_snippet": r.changelog_snippet} for r in plan.releases], "changelog_fragment": plan.changelog_fragment}
-    return 0, _execute_apply(repo_dir=repo_dir, pr_specs=specs, default_date=def_date, remote=remote, branch=args.branch, no_fetch=bool(args.no_fetch), allow_tag_gap=bool(args.allow_tag_gap), skip_archived=bool(args.skip_archived), dry_run=bool(args.dry_run), push=bool(args.push), allow_detached=bool(args.allow_detached), _check_runner=_check_runner, _tag_creator=_tag_creator, _push_runner=_push_runner, _ls_remote_runner=_ls_remote_runner)
+        eff_create_tags = resolve_create_tags(root) if create_tags_arg is None else create_tags_arg
+        plan = build_release_plan(root, specs, default_date=def_date, allow_tag_gap=bool(args.allow_tag_gap), skip_archived=bool(args.skip_archived), create_tags=eff_create_tags)
+        return 0, {"schema": SCHEMA_VERSION, "command": "plan", "ok": True, "noop": not plan.releases, "create_tags": eff_create_tags, "base_version": plan.baseline.version, "latest_tag": plan.baseline.latest_tag, "tag_gap": plan.baseline.tag_gap, "final_version": plan.final_version, "date": plan.date, "files": list(ALLOWED_RELEASE_FILES) if plan.releases else [], "skipped_prs": list(plan.skipped_prs), "releases": [{"pr": r.pr, "title": r.title, "type": r.cc_type, "scope": r.cc_scope, "summary": r.summary, "bump": r.bump, "version": r.version, "tag": r.tag, "date": r.date, "notes_source": r.notes_source, "sections": r.sections, "changelog_snippet": r.changelog_snippet} for r in plan.releases], "changelog_fragment": plan.changelog_fragment}
+    return 0, _execute_apply(repo_dir=repo_dir, pr_specs=specs, default_date=def_date, remote=remote, branch=args.branch, no_fetch=bool(args.no_fetch), allow_tag_gap=bool(args.allow_tag_gap), skip_archived=bool(args.skip_archived), dry_run=bool(args.dry_run), push=bool(args.push), allow_detached=bool(args.allow_detached), create_tags=create_tags_arg, _check_runner=_check_runner, _tag_creator=_tag_creator, _push_runner=_push_runner, _ls_remote_runner=_ls_remote_runner)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

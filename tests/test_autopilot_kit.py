@@ -1861,6 +1861,144 @@ class AutopilotKitTests(unittest.TestCase):
         pr_ap_wf = (REPO_ROOT / "templates/.github/workflows/pr-autopilot.yml").read_text(encoding="utf-8")
         self.assertIn("--no-label-sync", pr_ap_wf)
 
+    def test_release_create_tags_disabled_skips_tag_check_and_push(self) -> None:
+        import shutil
+        import stat
+        import time
+
+        def _handle_remove_error(func, path, exc):
+            err = exc if isinstance(exc, BaseException) else exc[1]
+            for attempt in range(5):
+                try:
+                    os.chmod(path, stat.S_IWRITE)
+                    func(path)
+                    return
+                except PermissionError as retry_err:
+                    err = retry_err
+                    if getattr(retry_err, "winerror", None) != 32 or attempt == 4:
+                        raise err
+                    time.sleep(0.05 * (attempt + 1))
+            raise err
+
+        td = tempfile.mkdtemp(prefix="autopilot_no_tags_")
+        try:
+            root = Path(td)
+            src = root / "src"
+            remote_bare = root / "origin.git"
+            src.mkdir()
+
+            def _git(cwd: Path, *args: str) -> str:
+                proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", check=False)
+                self.assertEqual(proc.returncode, 0, f"git {args} failed: {proc.stderr or proc.stdout}")
+                return proc.stdout.strip()
+
+            _git(src, "init", "-b", "main")
+            _git(src, "config", "user.name", "Test Bot")
+            _git(src, "config", "user.email", "test-bot@example.com")
+            # Intentionally leave tag at v1.0.0 while VERSION is already 1.0.5 (tag gap)
+            (src / "VERSION").write_bytes(b"1.0.5\n")
+            (src / "README.md").write_bytes(b"# Demo\n\nVersion: [VERSION](VERSION) (`1.0.5`)\n")
+            (src / "CHANGELOG.md").write_bytes(b"# Changelog\n\n## [Unreleased]\n\n## [1.0.5] - 2026-12-09\n\n### Added\n- init\n")
+            (src / ".autopilot").mkdir()
+            pol_path = src / ".autopilot" / "policy.json"
+            pol_path.write_text(json.dumps({"repository": "Acme/demo", "default_branch": "main", "release": {"strategy": "per-pr", "create_tags": False, "verify_scripts": []}}, indent=2) + "\n", encoding="utf-8")
+            _git(src, "add", ".")
+            _git(src, "commit", "-m", "chore: init")
+            _git(src, "tag", "v1.0.0")
+            _git(root, "clone", "--bare", str(src), str(remote_bare))
+            _git(src, "remote", "add", "origin", str(remote_bare))
+
+            # Negative: explicit create_tags=True still rejects VERSION vs tag drift
+            with self.assertRaises(RELEASE_SYNC.ReleaseSyncError):
+                RELEASE_SYNC.inspect_baseline(src, create_tags=True)
+
+            # Policy default & strict boolean validation
+            self.assertFalse(RELEASE_SYNC.resolve_create_tags(src))
+            bad_pol = root / "bad-policy.json"
+            bad_pol.write_text('{"repository": "Acme/demo", "release": {"strategy": "per-pr", "create_tags": "false"}}\n', encoding="utf-8")
+            with self.assertRaises(RELEASE_SYNC.ReleaseSyncError):
+                RELEASE_SYNC.resolve_create_tags(src, policy_path=bad_pol)
+            rc_bad, res_bad = AUTO_REL.run_auto_release(repo_root=src, policy_path=bad_pol, manual=True, explicit_prs_raw="10")
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("invalid release.create_tags", res_bad.get("reason", ""))
+
+            notes_file = root / "notes.json"
+            notes_file.write_text(json.dumps({"Fixed": ["仅更新版本号与日志"]}), encoding="utf-8")
+
+            # plan respects policy.release.create_tags=false and allows tag gap
+            rc_pl, pay_pl = RELEASE_SYNC._run_cli_internal([
+                "plan", "--repo-dir", str(src), "--pr", "10",
+                "--title", "fix(release): skip git tag", "--notes-file", str(notes_file), "--date", "2026-12-09",
+            ])
+            self.assertEqual((rc_pl, pay_pl["ok"], pay_pl["create_tags"], pay_pl["final_version"], pay_pl["releases"][0]["tag"]), (0, True, False, "1.0.6", ""))
+
+            # apply --push updates VERSION/README/CHANGELOG only, never calls _tag_creator, pushes branch only
+            tag_calls: list[dict] = []
+            pushed_cmds: list[list[str]] = []
+
+            def _forbidden_tag_creator(*_a, **kw):
+                tag_calls.append(kw)
+                raise AssertionError("tag creator must not be called when create_tags=False")
+
+            def _capture_push(cwd: Path, args):
+                pushed_cmds.append(list(args))
+                return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", check=False)
+
+            rc_ap, pay_ap = RELEASE_SYNC._run_cli_internal(
+                ["apply", "--repo-dir", str(src), "--push", "--pr", "10", "--title", "fix(release): skip git tag", "--notes-file", str(notes_file), "--date", "2026-12-09"],
+                _tag_creator=_forbidden_tag_creator,
+                _push_runner=_capture_push,
+            )
+            self.assertEqual((rc_ap, pay_ap["ok"], pay_ap["pushed"], pay_ap["create_tags"], pay_ap["version"], pay_ap["tag"], pay_ap["tag_sha"]), (0, True, True, False, "1.0.6", "", ""))
+            self.assertEqual(tag_calls, [])
+            self.assertEqual(len(pushed_cmds), 1)
+            self.assertFalse(any("refs/tags/" in tok for tok in pushed_cmds[0]), pushed_cmds[0])
+            self.assertTrue(any(tok.endswith(":refs/heads/main") for tok in pushed_cmds[0]), pushed_cmds[0])
+            self.assertEqual((src / "VERSION").read_text(encoding="utf-8").strip(), "1.0.6")
+            self.assertIn("Version: [VERSION](VERSION) (`1.0.6`)", (src / "README.md").read_text(encoding="utf-8"))
+            self.assertIn("## [1.0.6] - 2026-12-09", (src / "CHANGELOG.md").read_text(encoding="utf-8"))
+            self.assertEqual(_git(src, "log", "-1", "--pretty=%s"), "chore(release): v1.0.6")
+            self.assertEqual(_git(src, "tag", "-l").splitlines(), ["v1.0.0"])
+            self.assertEqual(_git(remote_bare, "tag", "-l").splitlines(), ["v1.0.0"])
+
+            # auto_release_changelog passes --no-tags and renders clean step summary without empty tag backticks
+            seen_cmd: list[str] = []
+
+            def _fake_rel_runner(cmd, **_kw):
+                seen_cmd.extend(cmd)
+                out = {"ok": True, "noop": False, "version": "1.0.7", "tag": "", "pushed": True, "skipped_prs": [], "releases": [{"pr": 11, "version": "1.0.7", "tag": "", "date": "2026-12-09"}]}
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(out), "")
+
+            ev = {"pull_request": {"number": 11, "title": "docs(kb): update", "body": "", "merged": True, "merged_at": "2026-12-09T14:00:00Z", "base": {"ref": "main"}, "labels": []}}
+            rc_ar, res_ar = AUTO_REL.run_auto_release(repo_root=src, policy_path=pol_path, event_data=ev, push=True, runner=_fake_rel_runner)
+            self.assertEqual((rc_ar, res_ar["ok"], res_ar["create_tags"], res_ar["version"], res_ar["tag"]), (0, True, False, "1.0.7", ""))
+            self.assertIn("--no-tags", seen_cmd)
+
+            summary_file = root / "summary.md"
+            prev_sum = os.environ.get("GITHUB_STEP_SUMMARY")
+            os.environ["GITHUB_STEP_SUMMARY"] = str(summary_file)
+            try:
+                AUTO_REL._write_step_summary(res_ar)
+            finally:
+                if prev_sum is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = prev_sum
+            summary_txt = summary_file.read_text(encoding="utf-8")
+            self.assertIn("`1.0.7` (no tag)", summary_txt)
+            self.assertIn("PR `#11` -> `v1.0.7`", summary_txt)
+
+            # Status card preserves v-prefixed version label when tag is empty
+            st = STATUS_CARD.make_initial_state(11, head_sha="a" * 40)
+            STATUS_CARD.apply_release_sync(st, 11, res_ar, has_local_sync=False)
+            self.assertEqual(st["stages"]["release_sync"]["node_sub"], "v1.0.7")
+            self.assertIn("(v1.0.7)", st["headline"])
+        finally:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(td, onexc=_handle_remove_error)
+            else:
+                shutil.rmtree(td, onerror=_handle_remove_error)
+
 
 if __name__ == "__main__":
     unittest.main()
