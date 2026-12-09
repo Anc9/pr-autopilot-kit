@@ -20,12 +20,12 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout PR merge commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -46,7 +46,7 @@ jobs:
       - name: Checkout trusted main for status card update
         if: ${{ github.event_name == 'pull_request' }}
         continue-on-error: true
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 1
