@@ -260,7 +260,8 @@ def build_review_prompt(pr_meta: dict[str, Any], diff_stat: str, changed_files: 
     repo_slug = str(policy.get("repository") or "owner/repo").strip()
     return (
         f"You are `{reviewer_login}`, the independent READ-ONLY PR reviewer for `{repo_slug}`.\n"
-        "You MUST NOT modify, create, or delete any file in the working directory.\n\n"
+        "You MUST NOT modify, create, or delete any file in the working directory.\n"
+        "Use ONLY built-in file read/search tools; do NOT invoke Bash/shell/command tools (even read-only commands).\n\n"
         f"## Review Policy (Trusted `main` SSOT)\n{''.join(extras)}"
         f"- Allowed BLOCKING severities ONLY: {', '.join(block_sevs)}{non_block_note} "
         "(`P0` = guaranteed crash/data loss/security redline/CI break; `P1` = realistic non-fatal bug; `P2` = rare corner case)\n"
@@ -542,10 +543,19 @@ def compute_pr_diff_bundle(repo_root: Path, base_ref: str, head_sha: str, *, max
     return (stat_p.stdout if stat_p.returncode == 0 else ""), changed, diff_text, trunc, ""
 
 
-def _extract_agy_json_envelope(raw_text: str) -> tuple[dict[str, Any] | None, str]:
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n?```", re.IGNORECASE | re.DOTALL)
+_RETRYABLE_AGY_OUTPUT_PREFIXES: tuple[str, ...] = (
+    "agy print produced empty stdout",
+    "agy print response missing dict `structured_output`",
+)
+_HEADLESS_DENY_SETTINGS = json.dumps({"permissions": {"deny": ["command(*)"]}})
+
+
+def _extract_agy_json_envelope(raw_text: str, stderr_text: str = "") -> tuple[dict[str, Any] | None, str]:
     text = raw_text.strip()
     if not text:
-        return None, "agy print produced empty stdout"
+        _, diag = _pr_autofix._summarize_agy_output(raw_text, stderr_text)
+        return None, f"agy print produced empty stdout ({diag})"
     outer: Any = None
     try:
         outer = json.loads(text)
@@ -561,21 +571,28 @@ def _extract_agy_json_envelope(raw_text: str) -> tuple[dict[str, Any] | None, st
                 except json.JSONDecodeError:
                     continue
     if not isinstance(outer, dict):
-        return None, "agy print returned non-JSON review output"
+        _, diag = _pr_autofix._summarize_agy_output(raw_text, stderr_text)
+        return None, f"agy print returned non-JSON review output ({diag})"
     if (st := str(outer.get("status") or "").strip().upper()) and st != "SUCCESS":
         msg = str(outer.get("error") or outer.get("message") or "").strip()[:300]
         return None, f"agy print finished with status={st}" + (f": {msg}" if msg else "")
     if isinstance(outer.get("structured_output"), dict):
         return outer["structured_output"], ""
     if isinstance(resp := outer.get("response"), str) and (cr := resp.strip()):
-        if cr.startswith("```"):
-            cr = re.sub(r"\n?```\s*$", "", re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cr)).strip()
-        try:
-            if isinstance(parsed := json.loads(cr), dict):
+        primary = re.sub(r"\n?```\s*$", "", re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", cr)).strip() if cr.startswith("```") else cr
+        candidates = [primary]
+        for match in reversed(_FENCED_JSON_RE.findall(cr)):
+            if (blk := match.strip()) and blk not in candidates:
+                candidates.append(blk)
+        for idx, cand_txt in enumerate(candidates):
+            try:
+                parsed = json.loads(cand_txt)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and (idx == 0 or "verdict" in parsed):
                 return parsed, ""
-        except json.JSONDecodeError:
-            pass
-    return None, f"agy print response missing dict `structured_output` (status={st or 'EMPTY'}, turns={outer.get('num_turns')}, duration={outer.get('duration_seconds')})"
+    _, diag = _pr_autofix._summarize_agy_output(json.dumps(outer, ensure_ascii=False), stderr_text)
+    return None, f"agy print response missing dict `structured_output` ({diag})"
 
 
 def run_codex_exec(codex_bin: str, prompt: str, *, snapshot_dir: Path, schema: dict[str, Any], model: str, effort: str, timeout_sec: int = DEFAULT_REVIEW_TIMEOUT_SEC, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> tuple[dict[str, Any] | None, str]:
@@ -601,29 +618,47 @@ def run_codex_exec(codex_bin: str, prompt: str, *, snapshot_dir: Path, schema: d
         return (parsed, "") if isinstance(parsed, dict) else (None, f"codex exec returned non-object JSON: {type(parsed).__name__}")
 
 
-def run_agy_exec(agy_bin: str, prompt: str, *, snapshot_dir: Path, schema: dict[str, Any], model: str, effort: str, timeout_sec: int = DEFAULT_REVIEW_TIMEOUT_SEC, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> tuple[dict[str, Any] | None, str]:
+def run_agy_exec(agy_bin: str, prompt: str, *, snapshot_dir: Path, schema: dict[str, Any], model: str, effort: str, timeout_sec: int = DEFAULT_REVIEW_TIMEOUT_SEC, max_attempts: int = 2, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run, clock_fn: Callable[[], float] = time.monotonic) -> tuple[dict[str, Any] | None, str]:
     before = _snapshot_tree(snapshot_dir)
+    attempts = max(1, int(max_attempts))
     with tempfile.TemporaryDirectory(prefix="autopilot-agy-rev-") as td:
         tmp = Path(td)
-        sp, pp = tmp / "review-schema.json", tmp / "review-prompt.md"
-        sp.write_text(json.dumps(schema, indent=2), encoding="utf-8")
-        pp.write_text(prompt, encoding="utf-8")
+        sp, pp, cfg_p = tmp / "review-schema.json", tmp / "review-prompt.md", tmp / "agy-settings.json"
+        sp.write_text(json.dumps(schema, indent=2), encoding="utf-8", newline="\n")
+        pp.write_text(prompt, encoding="utf-8", newline="\n")
+        # Explicitly deny shell commands so headless `plan` returns a tool error
+        # instead of auto-denying an interactive prompt and exiting rc=0 without structured_output.
+        cfg_p.write_text(_HEADLESS_DENY_SETTINGS, encoding="utf-8", newline="\n")
         tsec = max(30, int(timeout_sec))
-        msg = (
-            f"Read and follow the complete PR review instructions in {pp}. "
-            "Strict read-only mode: do not modify, create, or delete any files, and avoid shell commands blocked by sandbox. "
-            f"Budget: focus only on high-risk changed files (at most ~25 targeted file reads / <= 10 turns) and emit your final JSON verdict well within {max(60, tsec - 90)}s."
-        )
-        cmd = _pr_autofix._build_agy_cmd(agy_bin, mode="plan", model=model, effort=effort, add_dir=tmp, timeout_sec=tsec, print_msg=msg, schema_path=sp)
-        try:
-            proc = runner(cmd, cwd=snapshot_dir, input_text="", timeout=tsec + 30)
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            return None, f"agy print failed: {exc}"
-        if _snapshot_tree(snapshot_dir) != before:
-            return None, "read-only integrity violation: PR snapshot changed during agy print"
-        if proc.returncode != 0:
-            return None, f"agy print failed (rc={proc.returncode}): {(proc.stderr or proc.stdout or '').strip()[-400:]}"
-        return _extract_agy_json_envelope(proc.stdout or "")
+        deadline = clock_fn() + tsec
+        last_err = ""
+        for attempt in range(1, attempts + 1):
+            remaining = tsec if attempt == 1 else int(deadline - clock_fn())
+            if attempt > 1 and remaining < 60:
+                return None, f"{last_err} (retry skipped: only {max(0, remaining)}s remaining)"
+            retry_hint = " Previous read-only attempt returned no structured JSON object; do NOT call any shell/command tool and emit ONLY the final JSON object matching the schema." if attempt > 1 else ""
+            msg = (
+                f"Read and follow the complete PR review instructions in {pp}. "
+                "Strict read-only mode: use ONLY built-in file read/search tools; NEVER call Bash/shell/command tools (even read-only commands) and do not modify, create, or delete any files. "
+                f"Budget: focus only on high-risk changed files (at most ~25 targeted file reads / <= 10 turns) and emit your final JSON verdict well within {max(30, remaining - 90)}s.{retry_hint}"
+            )
+            cmd = _pr_autofix._build_agy_cmd(agy_bin, mode="plan", model=model, effort=effort, add_dir=tmp, settings_path=cfg_p, timeout_sec=remaining, print_msg=msg, schema_path=sp)
+            try:
+                proc = runner(cmd, cwd=snapshot_dir, input_text="", timeout=remaining + 30)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return None, f"agy print failed: {exc}"
+            if _snapshot_tree(snapshot_dir) != before:
+                return None, "read-only integrity violation: PR snapshot changed during agy print"
+            if proc.returncode != 0:
+                return None, f"agy print failed (rc={proc.returncode}): {(proc.stderr or proc.stdout or '').strip()[-400:]}"
+            parsed, err = _extract_agy_json_envelope(proc.stdout or "", proc.stderr or "")
+            if parsed is not None:
+                return parsed, ""
+            last_err = f"attempt {attempt}/{attempts}: {err}" if attempts > 1 else err
+            print(f"[pr_auto_review] {last_err}", file=sys.stderr, flush=True)
+            if not err.startswith(_RETRYABLE_AGY_OUTPUT_PREFIXES):
+                return None, err
+        return None, last_err
 
 
 def submit_bot_review(pr_number: int, head_sha: str, verdict: str, body_markdown: str, *, role: str = "reviewer", gh_bot_path: Path = DEFAULT_GH_BOT_PATH, python_exe: str | None = None, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> tuple[bool, bool, str]:

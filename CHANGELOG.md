@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-09
+
+### Fixed
+- 修复 `scripts/pr_auto_review.py` 的只读审阅 `run_agy_exec()` 偶发返回 `agy print response missing dict structured_output (status=SUCCESS, turns=1)` 的问题：对齐 `run_agy_fix()` 注入会话级临时 `--settings` 显式拒绝 `command(*)`（保留 `--mode plan --sandbox`）并收紧 prompt 禁止调用任何终端命令；支持从带前导说明文字的 fenced JSON 块中提取含 `verdict` 的对象（仍经 `validate_review_payload()` 严格校验）；复用 `_pr_autofix._summarize_agy_output()` 透出 `cid`、`denied_actions`、`response` 与 `stderr` 诊断摘要；并在剩余总超时预算 `>= 60s` 且快照未被改动时，对 `empty stdout` / 缺失 `structured_output` 执行 1 次自动只读重试。
+
+### Changed
+- 将工作流与模板中的 `actions/checkout` 与 `actions/setup-python` 统一升级至 `v7`（`bfd621e`）。
+
 ## [1.4.0] - 2026-12-09
 
 ### Features

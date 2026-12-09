@@ -1333,6 +1333,89 @@ class AutopilotKitTests(unittest.TestCase):
         self.assertIsNone(pat.fullmatch("v1.4.0-rc.1"))
         self.assertIsNone(pat.fullmatch("v01.2.3"))
 
+    def test_run_agy_exec_denies_commands_extracts_fenced_and_retries_once(self) -> None:
+        schema = {"type": "object"}
+        verdict_obj = {"verdict": "APPROVE", "summary": "无阻塞问题", "blocking_findings": [], "advisory_notes": []}
+
+        # 1) Extracts fenced JSON containing `verdict` even when wrapped with preamble prose; ignores unrelated JSON snippet
+        prose_ok = json.dumps({"status": "SUCCESS", "response": f"已完成只读核查：\n```json\n{json.dumps(verdict_obj, ensure_ascii=False)}\n```"})
+        parsed, err = PR_REV._extract_agy_json_envelope(prose_ok)
+        self.assertEqual((parsed, err), (verdict_obj, ""))
+
+        prose_unrelated = json.dumps({"status": "SUCCESS", "num_turns": 1, "duration_seconds": 12.3, "conversation_id": "cid-rev-1", "denied_actions": [{"action": "command", "display_name": "Bash"}], "response": "说明：\n```json\n{\"foo\": 1}\n```"})
+        p_bad, e_bad = PR_REV._extract_agy_json_envelope(prose_unrelated, "warn tail")
+        self.assertIsNone(p_bad)
+        for needle in ("missing dict `structured_output`", "cid=cid-rev-1", "denied=[command:Bash]", "stderr=warn tail"):
+            self.assertIn(needle, e_bad)
+
+        with tempfile.TemporaryDirectory() as td:
+            snap = Path(td)
+            (snap / "demo.py").write_text("x = 1\n", encoding="utf-8")
+
+            # 2) Injects --settings denying command(*), retries once on missing structured_output using remaining wall-clock budget
+            seen_cmds: list[list[str]] = []
+            seen_settings: list[dict] = []
+            ticks = iter([100.0, 300.0])
+            responses = iter([
+                subprocess.CompletedProcess(["agy"], 0, prose_unrelated, "auto-denied"),
+                subprocess.CompletedProcess(["agy"], 0, json.dumps({"status": "SUCCESS", "structured_output": verdict_obj}), ""),
+            ])
+
+            def _retry_runner(cmd, **_kw):
+                c = list(cmd)
+                seen_cmds.append(c)
+                if "--settings" in c:
+                    seen_settings.append(json.loads(Path(c[c.index("--settings") + 1]).read_text(encoding="utf-8")))
+                return next(responses)
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                out, rerr = PR_REV.run_agy_exec("agy", "review", snapshot_dir=snap, schema=schema, model="m", effort="medium", timeout_sec=600, runner=_retry_runner, clock_fn=lambda: next(ticks))
+            self.assertEqual((out, rerr), (verdict_obj, ""))
+            self.assertEqual(len(seen_cmds), 2)
+            self.assertEqual(seen_settings, [{"permissions": {"deny": ["command(*)"]}}] * 2)
+            self.assertIn("--mode", seen_cmds[0])
+            self.assertEqual(seen_cmds[0][seen_cmds[0].index("--mode") + 1], "plan")
+            self.assertIn("--sandbox", seen_cmds[0])
+            self.assertEqual(seen_cmds[1][seen_cmds[1].index("--print-timeout") + 1], "400s")
+            self.assertIn("Previous read-only attempt", seen_cmds[1][-1])
+            self.assertIn("cid=cid-rev-1", err_buf.getvalue())
+
+            # 3) Skips retry when remaining wall-clock budget < 60s
+            low_ticks = iter([100.0, 660.0])
+            calls = {"n": 0}
+            with contextlib.redirect_stderr(io.StringIO()):
+                out_low, err_low = PR_REV.run_agy_exec(
+                    "agy", "review", snapshot_dir=snap, schema=schema, model="m", effort="medium", timeout_sec=600,
+                    runner=lambda cmd, **_kw: (calls.__setitem__("n", calls["n"] + 1) or subprocess.CompletedProcess(cmd, 0, prose_unrelated, "")),
+                    clock_fn=lambda: next(low_ticks),
+                )
+            self.assertIsNone(out_low)
+            self.assertEqual(calls["n"], 1)
+            self.assertIn("retry skipped: only 40s remaining", err_low)
+
+            # 4) Does NOT retry on non-zero exit code, status=FAILED, or read-only snapshot mutation
+            for proc_ret in (
+                subprocess.CompletedProcess(["agy"], 1, "", "boom"),
+                subprocess.CompletedProcess(["agy"], 0, json.dumps({"status": "FAILED", "error": "quota"}), ""),
+            ):
+                calls["n"] = 0
+                with contextlib.redirect_stderr(io.StringIO()):
+                    out_nr, _ = PR_REV.run_agy_exec(
+                        "agy", "review", snapshot_dir=snap, schema=schema, model="m", effort="medium", timeout_sec=600,
+                        runner=lambda _c, r=proc_ret, **_kw: (calls.__setitem__("n", calls["n"] + 1) or r),
+                    )
+                self.assertIsNone(out_nr)
+                self.assertEqual(calls["n"], 1)
+
+            def _mutating_runner(cmd, **_kw):
+                (snap / "demo.py").write_text("x = 2\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, prose_unrelated, "")
+
+            out_mut, err_mut = PR_REV.run_agy_exec("agy", "review", snapshot_dir=snap, schema=schema, model="m", effort="medium", timeout_sec=600, runner=_mutating_runner)
+            self.assertIsNone(out_mut)
+            self.assertIn("read-only integrity violation", err_mut)
+
 
 if __name__ == "__main__":
     unittest.main()
