@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
+_WIN_NO_WINDOW: dict[str, object] = {"startupinfo": subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)} if hasattr(subprocess, "STARTF_USESHOWWINDOW") else {}
 import sys
 from typing import Any, Sequence
 
@@ -229,6 +230,7 @@ def _run_gh_json(
             errors="replace",
             timeout=timeout,
             check=False,
+            **_WIN_NO_WINDOW
         )
     except subprocess.TimeoutExpired:
         return None, f"{label} timed out after {timeout}s"
@@ -279,6 +281,7 @@ def execute_squash_merge(repo: str, pr_number: int, head_oid: str) -> tuple[bool
             errors="replace",
             timeout=DEFAULT_MERGE_TIMEOUT_SEC,
             check=False,
+            **_WIN_NO_WINDOW
         )
     except subprocess.TimeoutExpired:
         return False, f"gh pr merge timed out after {DEFAULT_MERGE_TIMEOUT_SEC}s"

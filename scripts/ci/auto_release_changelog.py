@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+_WIN_NO_WINDOW: dict[str, object] = {"startupinfo": subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)} if hasattr(subprocess, "STARTF_USESHOWWINDOW") else {}
 import sys
 import tempfile
 from typing import Any, Callable, Sequence
@@ -385,6 +386,7 @@ def _default_runner(cmd: Sequence[str], *, cwd: Path) -> subprocess.CompletedPro
         errors="replace",
         timeout=300,
         check=False,
+        **_WIN_NO_WINDOW
     )
 
 

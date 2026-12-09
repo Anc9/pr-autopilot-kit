@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-09
+
+### Fixed
+- Windows 下为 `scripts/` 全部 23 处 `subprocess.run` 调用统一透传 `STARTUPINFO(STARTF_USESHOWWINDOW, SW_HIDE)`（非 Windows 平台保持零额外参数），避免自托管 Runner 以无控制台方式托管时调用 `agy.exe` / `git` / `gh` / `openssl` 弹出黑色命令行窗口。
+
 ## [1.2.0] - 2026-12-09
 
 ### Fixed

@@ -29,6 +29,7 @@ import re
 import shutil
 import stat
 import subprocess
+_WIN_NO_WINDOW: dict[str, object] = {"startupinfo": subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)} if hasattr(subprocess, "STARTF_USESHOWWINDOW") else {}
 import sys
 import tempfile
 import time
@@ -172,6 +173,7 @@ def sign_rs256(signing_input: bytes, pem_path: Path) -> bytes:
             capture_output=True,
             timeout=30,
             check=False,
+            **_WIN_NO_WINDOW
         )
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
@@ -249,6 +251,7 @@ def _git_current_branch(repo_dir: Path) -> str:
         errors="replace",
         timeout=30,
         check=False,
+        **_WIN_NO_WINDOW
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git rev-parse failed in {repo_dir}: {(proc.stderr or proc.stdout).strip()}")
@@ -385,6 +388,7 @@ def cmd_commit(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         errors="replace",
         timeout=60,
         check=False,
+        **_WIN_NO_WINDOW
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git commit failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
@@ -397,6 +401,7 @@ def cmd_commit(cfg: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         errors="replace",
         timeout=15,
         check=True,
+        **_WIN_NO_WINDOW
     ).stdout.strip()
     return {
         "ok": True,
@@ -466,6 +471,7 @@ def cmd_push(
             errors="replace",
             timeout=120,
             check=False,
+            **_WIN_NO_WINDOW
         )
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).replace(minted["token"], "***")

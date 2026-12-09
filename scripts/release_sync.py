@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+_WIN_NO_WINDOW: dict[str, object] = {"startupinfo": subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)} if hasattr(subprocess, "STARTF_USESHOWWINDOW") else {}
 import sys
 import tempfile
 from typing import Any, Callable, Sequence
@@ -206,7 +207,7 @@ def _git_env() -> dict[str, str]:
 def _git_bytes(args: Sequence[str], *, cwd: Path, check: bool = True, input_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
     cmd = ["git", *args]
     try:
-        proc = subprocess.run(cmd, cwd=str(cwd), input=input_bytes, capture_output=True, timeout=180, check=False, env=_git_env())
+        proc = subprocess.run(cmd, cwd=str(cwd), input=input_bytes, capture_output=True, timeout=180, check=False, env=_git_env(), **_WIN_NO_WINDOW)
     except subprocess.TimeoutExpired as exc:
         raise ReleaseSyncError(f"git 命令执行超时 ({exc.timeout}s): {' '.join(cmd)}") from exc
     except OSError as exc:
@@ -733,7 +734,7 @@ def _run_mandatory_checks(wt: Path, _step: PlannedRelease | None = None) -> list
     for rel in scripts:
         sp = _ensure_repo_file(wt, rel)
         try:
-            proc = subprocess.run([sys.executable, "-X", "utf8", "-B", str(sp)], cwd=str(wt), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, check=False)
+            proc = subprocess.run([sys.executable, "-X", "utf8", "-B", str(sp)], cwd=str(wt), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300, check=False, **_WIN_NO_WINDOW)
         except (subprocess.TimeoutExpired, OSError) as exc:
             raise ReleaseSyncError(f"强制校验执行异常 {rel}: {exc}") from exc
         if proc.returncode != 0:

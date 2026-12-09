@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+_WIN_NO_WINDOW: dict[str, object] = {"startupinfo": subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)} if hasattr(subprocess, "STARTF_USESHOWWINDOW") else {}
 import sys
 from typing import Any, Sequence
 
@@ -100,6 +101,7 @@ def _run_git_bytes(
             timeout=120,
             check=False,
             env=_git_env(),
+            **_WIN_NO_WINDOW
         )
     except subprocess.TimeoutExpired as exc:
         raise SyncLocalError(f"git 命令执行超时 ({exc.timeout}s): {' '.join(cmd)}") from exc

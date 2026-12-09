@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+_WIN_NO_WINDOW: dict[str, object] = {"startupinfo": subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)} if hasattr(subprocess, "STARTF_USESHOWWINDOW") else {}
 import sys
 import tarfile
 import tempfile
@@ -349,10 +350,10 @@ def compute_incremental_diff(repo_root: Path, prior_sha: str, head_sha: str, *, 
     if not (SHA_40_RE.match(prior_sha) and SHA_40_RE.match(head_sha)) or prior_sha == head_sha:
         return "", False, False
     try:
-        if subprocess.run(["git", "-C", str(repo_root), "cat-file", "-e", f"{prior_sha}^{{commit}}"], capture_output=True, timeout=15, check=False).returncode != 0:
-            if subprocess.run(["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", prior_sha], capture_output=True, timeout=60, check=False).returncode != 0:
+        if subprocess.run(["git", "-C", str(repo_root), "cat-file", "-e", f"{prior_sha}^{{commit}}"], capture_output=True, timeout=15, check=False, **_WIN_NO_WINDOW).returncode != 0:
+            if subprocess.run(["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", prior_sha], capture_output=True, timeout=60, check=False, **_WIN_NO_WINDOW).returncode != 0:
                 return "", False, False
-        proc = subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", "--unified=3", f"{prior_sha}..{head_sha}"], capture_output=True, timeout=30, check=False)
+        proc = subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", "--unified=3", f"{prior_sha}..{head_sha}"], capture_output=True, timeout=30, check=False, **_WIN_NO_WINDOW)
     except (subprocess.TimeoutExpired, OSError):
         return "", False, False
     return (*_truncate_utf8_lines(proc.stdout, max_bytes, "incremental diff"), True) if proc.returncode == 0 else ("", False, False)
@@ -387,7 +388,7 @@ def _invoke_autofix_safe(**kwargs: Any) -> tuple[str, dict[str, Any]]:
 
 
 def _default_run(cmd: Sequence[str], *, cwd: Path | None = None, input_text: str | None = None, timeout: int = 60) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(cmd), cwd=str(cwd) if cwd is not None else None, input=input_text, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
+    return subprocess.run(list(cmd), cwd=str(cwd) if cwd is not None else None, input=input_text, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, **_WIN_NO_WINDOW)
 
 
 def _find_cli(name: str, explicit_cands: Sequence[str], extra_paths: Sequence[Path], nt_names: Sequence[str]) -> str:
@@ -446,11 +447,11 @@ def extract_git_archive_safe(repo_root: Path, head_sha: str, dest_dir: Path, *, 
         return False, f"invalid head SHA: {head_sha!r}"
     if not skip_fetch:
         try:
-            if subprocess.run(["git", "-C", str(repo_root), "cat-file", "-e", f"{head_sha}^{{commit}}"], capture_output=True, timeout=15, check=False).returncode != 0:
+            if subprocess.run(["git", "-C", str(repo_root), "cat-file", "-e", f"{head_sha}^{{commit}}"], capture_output=True, timeout=15, check=False, **_WIN_NO_WINDOW).returncode != 0:
                 refs = [head_sha, *([f"refs/pull/{pr_number}/head"] if pr_number else [])]
                 last_err = ""
                 for ref in refs:
-                    fp = subprocess.run(["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", ref], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False)
+                    fp = subprocess.run(["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", ref], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False, **_WIN_NO_WINDOW)
                     if fp.returncode == 0:
                         last_err = ""
                         break
@@ -466,7 +467,7 @@ def extract_git_archive_safe(repo_root: Path, head_sha: str, dest_dir: Path, *, 
         tar_path = Path(tf.name)
     try:
         try:
-            arch = subprocess.run(["git", "-C", str(repo_root), "archive", "--format=tar", f"--output={tar_path}", head_sha], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False)
+            arch = subprocess.run(["git", "-C", str(repo_root), "archive", "--format=tar", f"--output={tar_path}", head_sha], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False, **_WIN_NO_WINDOW)
         except (subprocess.TimeoutExpired, OSError) as exc:
             return False, f"git archive {head_sha[:12]} failed: {exc}"
         if arch.returncode != 0:
@@ -498,7 +499,7 @@ def compute_pr_diff_bundle(repo_root: Path, base_ref: str, head_sha: str, *, max
     try:
         merge_base, last_err = "", ""
         for cand in (f"origin/{base_ref}", base_ref):
-            mb = subprocess.run(["git", "-C", str(repo_root), "merge-base", cand, head_sha], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
+            mb = subprocess.run(["git", "-C", str(repo_root), "merge-base", cand, head_sha], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False, **_WIN_NO_WINDOW)
             if mb.returncode == 0 and mb.stdout.strip():
                 merge_base = mb.stdout.strip().splitlines()[0].strip()
                 break
@@ -506,12 +507,12 @@ def compute_pr_diff_bundle(repo_root: Path, base_ref: str, head_sha: str, *, max
         if not merge_base:
             return "", [], "", False, f"git merge-base failed for {base_ref}..{head_sha[:12]}: {last_err}"
         rng = f"{merge_base}..{head_sha}"
-        names_p = subprocess.run(["git", "-C", str(repo_root), "diff", "--no-renames", "--name-only", "-z", rng], capture_output=True, timeout=30, check=False)
+        names_p = subprocess.run(["git", "-C", str(repo_root), "diff", "--no-renames", "--name-only", "-z", rng], capture_output=True, timeout=30, check=False, **_WIN_NO_WINDOW)
         if names_p.returncode != 0:
             return "", [], "", False, f"git diff --name-only failed: {names_p.stderr.decode('utf-8', errors='replace').strip()}"
         changed = sorted({r.decode("utf-8", errors="replace").strip().replace("\\", "/") for r in names_p.stdout.split(b"\x00") if r} - {""})
-        stat_p = subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", "--stat", rng], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False)
-        diff_p = subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", "--unified=3", rng], capture_output=True, timeout=60, check=False)
+        stat_p = subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", "--stat", rng], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False, **_WIN_NO_WINDOW)
+        diff_p = subprocess.run(["git", "-c", "core.quotepath=false", "-C", str(repo_root), "diff", "--no-renames", "--unified=3", rng], capture_output=True, timeout=60, check=False, **_WIN_NO_WINDOW)
     except (subprocess.TimeoutExpired, OSError) as exc:
         return "", [], "", False, f"git diff failed: {exc}"
     if diff_p.returncode != 0:
