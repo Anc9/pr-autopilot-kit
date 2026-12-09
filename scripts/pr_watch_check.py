@@ -34,6 +34,13 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 TS_PREFIX_RE = re.compile(r"^.*?\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s*")
 CARD_AUTHORS = frozenset({"github-actions", "github-actions[bot]"})
 FAIL_CONCLUSIONS = frozenset({"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"})
+NON_PAUSE_MARKER_STATUSES = frozenset({
+    "ready-to-merge",
+    "dry-run-ready",
+    "release-fast-track",
+    "version-sync-fast-track",
+    "doc-fast-track",
+})
 MAX_LOG_CHARS = 600
 MAX_LOG_LINES = 12
 
@@ -246,8 +253,8 @@ def evaluate_pr(
 
     markers = _latest_autopilot_markers(comments, pr_number)
     cur_markers = [m for m in markers if _sha_matches(m["sha"], head_sha)]
-    cur_pause = [m for m in cur_markers if m["status"] not in {"ready-to-merge", "dry-run-ready", "release-fast-track"}]
-    all_pause = [m for m in markers if m["status"] not in {"ready-to-merge", "dry-run-ready", "release-fast-track"}]
+    cur_pause = [m for m in cur_markers if m["status"] not in NON_PAUSE_MARKER_STATUSES]
+    all_pause = [m for m in markers if m["status"] not in NON_PAUSE_MARKER_STATUSES]
     cur_ready = [m for m in cur_markers if m["status"] == "ready-to-merge"]
 
     # 1. Current-head bootstrap fetch failure comment posted after checks began/ended.

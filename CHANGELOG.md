@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-09
+
+### Features
+- 新增可选且默认关闭（fail-closed）的**纯说明文档快道（`doc-fast-track`）**与**纯版本文件同步快道（`version-sync-fast-track`）**：
+  - `scripts/merge_gate.py` 新增 `FAST_TRACK_ACTIONS`、`is_pure_doc_pr()`、`is_pure_version_sync_pr()` 与统一入口 `evaluate_fast_track()`（优先级 `release-fast-track` > `version-sync-fast-track` > `doc-fast-track`），并抽离 `_collect_pr_file_endpoints()` 复用空列表与 `changedFiles` 截断拦截；`is_pure_doc_pr()` 强制拒绝受保护路径（含重命名 `previous_filename`）及 Agent 指令/提示词/技能文档（`AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`SKILL.md`、`copilot-instructions.md` 与 `skills`/`prompts`/`.agents`/`.claude`/`.gemini`/`.codex` 目录段）；`is_pure_version_sync_pr()` 强制 `required_files` 为非受保护、非 `.github/`、非 `.env*` 的精确纯数据版本文件（拒绝 `.py`/`.sh`/`.yml` 等脚本误配）、`allowed_companion_files` 仅允许非指令纯说明文档，并禁止 `removed`/`renamed` 与仅改伴随文档的 PR。
+  - `scripts/pr_auto_review.py` 接入 `evaluate_fast_track()`，命中后跳过快照隔离与 AI 审阅并写入对应快道 marker；`scripts/ci/pr_status_card.py` 新增 `FAST_TRACK_COPY` 与兼容旧卡片的可选字段 `fast_track_kind`；`scripts/pr_watch_check.py` 将新快道状态纳入 `NON_PAUSE_MARKER_STATUSES` 防止误报 `notify_needs_human`。
+  - `.autopilot/policy.json`、`config/policy.example.json` 与 `README.md` 补充 `fast_track_doc_pr` 和 `fast_track_version_sync` 配置项及说明，`tests/test_autopilot_kit.py` 新增 `test_doc_and_version_sync_fast_tracks_fail_closed` 覆盖正负向契约与端到端快道合入。
+
 ## [1.4.1] - 2026-12-09
 
 ### Fixed

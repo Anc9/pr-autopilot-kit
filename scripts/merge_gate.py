@@ -25,6 +25,18 @@ DEFAULT_REQUIRED_CHECKS: tuple[str, ...] = ("PR Gate (pr-gate)",)
 DEFAULT_REQUIRED_WORKFLOW = "PR Check"
 _DOC_EXTENSIONS: tuple[str, ...] = (".md", ".markdown", ".txt", ".rst")
 _DOC_FORBIDDEN_PREFIXES: tuple[str, ...] = (".github/workflows/", "scripts/", "tools/", "tests/")
+_AGENT_INSTRUCTION_DOC_NAMES: frozenset[str] = frozenset(
+    {"agents.md", "claude.md", "gemini.md", "skill.md", "copilot-instructions.md"}
+)
+_AGENT_INSTRUCTION_SEGMENTS: frozenset[str] = frozenset(
+    {"skills", "prompts", ".agents", ".claude", ".gemini", ".codex"}
+)
+_VERSION_SYNC_PIN_EXTENSIONS: frozenset[str] = frozenset(
+    {".json", ".txt", ".version", ".toml", ".lock"}
+)
+FAST_TRACK_ACTIONS: frozenset[str] = frozenset(
+    {"release-fast-track", "version-sync-fast-track", "doc-fast-track"}
+)
 BAD_MERGE_STATES: frozenset[str] = frozenset({"DIRTY", "CONFLICTING"})
 GH_PR_VIEW_FIELDS = "state,isDraft,headRefOid,mergeable,mergeStateStatus,reviews,statusCheckRollup"
 GH_PR_GUARDRAIL_FIELDS = "baseRefName,isCrossRepository,labels,changedFiles"
@@ -595,6 +607,103 @@ def evaluate_auto_merge_guardrails(
     }
 
 
+def _is_agent_instruction_doc(rel_path: str) -> bool:
+    """Return True if path targets an agent instruction/prompt/skill document (fail-closed on unsafe paths)."""
+    norm, err = _normalize_repo_rel_path(rel_path)
+    if err or not norm:
+        return True
+    parts = [seg.lower() for seg in norm.split("/")]
+    return parts[-1] in _AGENT_INSTRUCTION_DOC_NAMES or any(seg in _AGENT_INSTRUCTION_SEGMENTS for seg in parts[:-1])
+
+
+def _is_version_sync_pin_path(rel_path: str) -> bool:
+    """Return True iff path is a non-executable version-pin data file outside `.github/`."""
+    norm, err = _normalize_repo_rel_path(rel_path)
+    if err or not norm:
+        return False
+    low = norm.lower()
+    if low == ".github" or low.startswith(".github/") or _is_agent_instruction_doc(norm):
+        return False
+    name = PurePosixPath(norm).name
+    name_low = name.lower()
+    if not name or name.endswith(".") or name_low == ".env" or name_low.startswith(".env."):
+        return False
+    suffix = PurePosixPath(norm).suffix.lower()
+    return suffix == "" or suffix in _VERSION_SYNC_PIN_EXTENSIONS
+
+
+def _protected_paths_from_policy(policy: dict[str, Any]) -> tuple[list[str] | None, str]:
+    am_cfg = ((policy.get("merge_gate") or {}).get("auto_merge")) if isinstance(policy, dict) else None
+    raw = am_cfg.get("protected_paths") if isinstance(am_cfg, dict) else None
+    if not isinstance(raw, list) or len(raw) == 0:
+        return None, "missing/empty auto_merge.protected_paths (fail-closed)"
+    return raw, ""
+
+
+def _normalize_exact_policy_paths(
+    raw_paths: Any,
+    field_name: str,
+    *,
+    allow_empty: bool = False,
+) -> tuple[dict[str, str] | None, str]:
+    if not isinstance(raw_paths, list):
+        return None, f"{field_name} must be a list"
+    if not raw_paths and not allow_empty:
+        return None, f"{field_name} missing or empty"
+    mapping: dict[str, str] = {}
+    for raw in raw_paths:
+        if not isinstance(raw, str):
+            return None, f"invalid non-string {field_name} entry: {raw!r}"
+        stripped = raw.strip()
+        if not stripped or stripped.endswith(("/", "\\")):
+            return None, f"{field_name} entry must be an exact file path: {raw!r}"
+        norm, err = _normalize_repo_rel_path(stripped)
+        if err:
+            return None, f"invalid {field_name} entry: {err}"
+        mapping[norm.lower()] = norm
+    return mapping, ""
+
+
+def _collect_pr_file_endpoints(
+    pr_files: Sequence[dict[str, Any]] | None,
+    *,
+    reported_count: Any = None,
+    forbid_statuses: frozenset[str] = frozenset(),
+) -> tuple[list[str] | None, str]:
+    if not isinstance(pr_files, (list, tuple)) or len(pr_files) == 0:
+        return None, "empty PR file list"
+    if reported_count is not None:
+        if not _is_non_negative_int(reported_count) or reported_count > len(pr_files):
+            return None, "truncated or invalid PR changedFiles count"
+    endpoints: list[str] = []
+    for entry in pr_files:
+        if not isinstance(entry, dict):
+            return None, "invalid PR file entry"
+        status = str(entry.get("status") or "").strip().lower()
+        if status and status in forbid_statuses:
+            return None, f"forbidden file status {status!r} for fast-track"
+        fname = entry.get("filename") if "filename" in entry else entry.get("path")
+        norm, err = _normalize_repo_rel_path(fname)
+        if err:
+            return None, f"unsafe file path: {err}"
+        endpoints.append(norm)
+        prev_raw = entry.get("previous_filename")
+        if prev_raw:
+            if "renamed" in forbid_statuses:
+                return None, f"renamed file forbidden for fast-track: {norm}"
+            prev_norm, prev_err = _normalize_repo_rel_path(prev_raw)
+            if prev_err:
+                return None, f"unsafe previous_filename: {prev_err}"
+            endpoints.append(prev_norm)
+    return endpoints, ""
+
+
+def _format_path_preview(paths: Sequence[str], *, limit: int = 5) -> str:
+    uniq = sorted(set(paths))
+    head = ", ".join(uniq[:limit])
+    return f"{head} (+{len(uniq) - limit} more)" if len(uniq) > limit else head
+
+
 def is_pure_release_pr(
     pr_files: Sequence[dict[str, Any]] | None,
     policy: dict[str, Any],
@@ -618,36 +727,135 @@ def is_pure_release_pr(
             return False, f"invalid release.allowed_files entry: {err}"
         allowed_set.add(norm)
 
-    if not isinstance(pr_files, (list, tuple)) or len(pr_files) == 0:
-        return False, "empty PR file list"
-    if reported_count is not None:
-        if not _is_non_negative_int(reported_count) or reported_count > len(pr_files):
-            return False, "truncated or invalid PR changedFiles count"
+    endpoints, ep_err = _collect_pr_file_endpoints(pr_files, reported_count=reported_count)
+    if endpoints is None:
+        return False, ep_err
 
     touched: set[str] = set()
-    for entry in pr_files:
-        if not isinstance(entry, dict):
-            return False, "invalid PR file entry"
-        fname = entry.get("filename") if "filename" in entry else entry.get("path")
-        norm, err = _normalize_repo_rel_path(fname)
-        if err:
-            return False, f"unsafe file path: {err}"
-        endpoints = [norm]
-        prev_raw = entry.get("previous_filename")
-        if prev_raw:
-            prev_norm, prev_err = _normalize_repo_rel_path(prev_raw)
-            if prev_err:
-                return False, f"unsafe previous_filename: {prev_err}"
-            endpoints.append(prev_norm)
-        for ep in endpoints:
-            if ep not in allowed_set:
-                return False, f"non-release file touched: {ep}"
-            touched.add(ep)
+    for ep in endpoints:
+        if ep not in allowed_set:
+            return False, f"non-release file touched: {ep}"
+        touched.add(ep)
 
     if not (touched & {"VERSION", "CHANGELOG.md"}):
         return False, "missing VERSION or CHANGELOG.md (standalone README edit requires review)"
 
     return True, f"pure release PR ({', '.join(sorted(touched))})"
+
+
+def is_pure_doc_pr(
+    pr_files: Sequence[dict[str, Any]] | None,
+    policy: dict[str, Any],
+    *,
+    reported_count: Any = None,
+) -> tuple[bool, str]:
+    """Return `(True, reason)` iff PR modifies only non-protected, non-instruction documentation files."""
+    am_cfg = ((policy.get("merge_gate") or {}).get("auto_merge")) if isinstance(policy, dict) else None
+    if not isinstance(am_cfg, dict) or am_cfg.get("fast_track_doc_pr") is not True:
+        return False, "fast_track_doc_pr disabled"
+
+    protected_paths, prot_err = _protected_paths_from_policy(policy)
+    if protected_paths is None:
+        return False, prot_err
+
+    endpoints, ep_err = _collect_pr_file_endpoints(pr_files, reported_count=reported_count)
+    if endpoints is None:
+        return False, ep_err
+
+    for ep in endpoints:
+        if matches_protected_path(ep, protected_paths) is not None:
+            return False, f"protected path touched: {ep}"
+        if _is_agent_instruction_doc(ep):
+            return False, f"agent instruction doc requires review: {ep}"
+        if not is_doc_only_path(ep):
+            return False, f"non-doc file touched: {ep}"
+
+    return True, f"pure doc PR ({_format_path_preview(endpoints)})"
+
+
+def is_pure_version_sync_pr(
+    pr_files: Sequence[dict[str, Any]] | None,
+    policy: dict[str, Any],
+    *,
+    reported_count: Any = None,
+) -> tuple[bool, str]:
+    """Return `(True, reason)` iff PR updates only declared non-executable version-pin files and doc companions."""
+    am_cfg = ((policy.get("merge_gate") or {}).get("auto_merge")) if isinstance(policy, dict) else None
+    vs_cfg = am_cfg.get("fast_track_version_sync") if isinstance(am_cfg, dict) else None
+    if not isinstance(vs_cfg, dict) or vs_cfg.get("enabled") is not True:
+        return False, "fast_track_version_sync disabled"
+
+    protected_paths, prot_err = _protected_paths_from_policy(policy)
+    if protected_paths is None:
+        return False, prot_err
+
+    req_map, req_err = _normalize_exact_policy_paths(
+        vs_cfg.get("required_files"), "fast_track_version_sync.required_files", allow_empty=False
+    )
+    if req_map is None:
+        return False, req_err
+
+    raw_companions = vs_cfg.get("allowed_companion_files")
+    if raw_companions is None:
+        comp_map: dict[str, str] = {}
+    else:
+        comp_map_opt, comp_err = _normalize_exact_policy_paths(
+            raw_companions, "fast_track_version_sync.allowed_companion_files", allow_empty=True
+        )
+        if comp_map_opt is None:
+            return False, comp_err
+        comp_map = comp_map_opt
+
+    for norm in req_map.values():
+        if matches_protected_path(norm, protected_paths) is not None:
+            return False, f"required_files entry hits protected path: {norm}"
+        if not _is_version_sync_pin_path(norm):
+            return False, f"required_files entry must be a non-executable version data file: {norm}"
+
+    for norm in comp_map.values():
+        if matches_protected_path(norm, protected_paths) is not None:
+            return False, f"allowed_companion_files entry hits protected path: {norm}"
+        if _is_agent_instruction_doc(norm) or not is_doc_only_path(norm):
+            return False, f"allowed_companion_files entry must be a non-instruction doc file: {norm}"
+
+    endpoints, ep_err = _collect_pr_file_endpoints(
+        pr_files, reported_count=reported_count, forbid_statuses=frozenset({"removed", "renamed"})
+    )
+    if endpoints is None:
+        return False, ep_err
+
+    hit_required = False
+    for ep in endpoints:
+        if matches_protected_path(ep, protected_paths) is not None:
+            return False, f"protected path touched: {ep}"
+        low = ep.lower()
+        if low in req_map:
+            hit_required = True
+        elif low not in comp_map:
+            return False, f"non-version-sync file touched: {ep}"
+
+    if not hit_required:
+        return False, "missing required version-sync file (companion-only edit requires review)"
+
+    return True, f"pure version-sync PR ({_format_path_preview(endpoints)})"
+
+
+def evaluate_fast_track(
+    pr_files: Sequence[dict[str, Any]] | None,
+    policy: dict[str, Any],
+    *,
+    reported_count: Any = None,
+) -> tuple[str, str]:
+    """Return `(action, reason)` for the first matched deterministic fast-track lane, or `('', '')`."""
+    for action, predicate in (
+        ("release-fast-track", is_pure_release_pr),
+        ("version-sync-fast-track", is_pure_version_sync_pr),
+        ("doc-fast-track", is_pure_doc_pr),
+    ):
+        matched, reason = predicate(pr_files, policy, reported_count=reported_count)
+        if matched:
+            return action, reason
+    return "", ""
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -4,7 +4,7 @@
 
 **面向多 Agent 协作的通用、Fail-Closed 无人值守 GitHub PR 闭环套件**
 
-当前版本：[VERSION](VERSION)（`1.4.1`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
+当前版本：[VERSION](VERSION)（`1.5.0`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
 
 [![CI](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -115,6 +115,8 @@ python -X utf8 -B "$KIT_DIR/scripts/ci/auto_release_changelog.py" \
 | `review.max_auto_fix_rounds` | `2` | 同一 PR `ci-failed` + `p0-review` 合计最大自动修复轮数 |
 | `review.block_on_severities` | `["P0"]` | 阻塞合入的严重级别列表（建议保持仅 `P0`） |
 | `merge_gate.auto_merge.dry_run` | `true` | **首次接入建议保持 `true`**，验证首条测试 PR 后再改为 `false` |
+| `merge_gate.auto_merge.fast_track_doc_pr` | `false` | 显式开启后，仅修改非受保护、非 Agent 指令/提示词说明文档（如 `docs/**`、`README.md`）的 PR 可在 CI 全绿后走 `doc-fast-track` 跳过 AI 审阅 |
+| `merge_gate.auto_merge.fast_track_version_sync` | `{"enabled": false, "required_files": [], "allowed_companion_files": ["README.md"]}` | 显式开启后，仅更新声明的纯数据版本钉选文件（如 `.autopilot/kit-version.json`、`KIT_VERSION`，拒绝脚本/workflow/受保护路径与删除重命名）及可选纯文档伴随文件时，走 `version-sync-fast-track` 跳过 AI 审阅 |
 | `merge_gate.auto_merge.protected_paths` | `[".github/workflows/", ...]` | 触及后禁止自动修复与自动合入的受保护路径前缀 |
 | `release.verify_scripts` | `[]` | 自动发版推送前在隔离工作树中执行的校验脚本列表 |
 

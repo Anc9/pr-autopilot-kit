@@ -74,6 +74,14 @@
       "enabled": true,
       "dry_run": false,
       "fast_track_release_pr": true,
+      "fast_track_doc_pr": false,
+      "fast_track_version_sync": {
+        "enabled": false,
+        "required_files": [],
+        "allowed_companion_files": [
+          "README.md"
+        ]
+      },
       "executor": "github-actions-pr-autopilot",
       "allow_fork_prs": false,
       "max_prod_changed_lines": 0,

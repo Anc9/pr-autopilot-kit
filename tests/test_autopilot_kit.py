@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +37,7 @@ RELEASE_SYNC = load_mod("kit_release_sync", "scripts/release_sync.py")
 AUTO_REL = load_mod("kit_auto_release", "scripts/ci/auto_release_changelog.py")
 SYNC_LOCAL = load_mod("kit_sync_local", "scripts/sync_local.py")
 CLEANUP = load_mod("kit_cleanup_branches", "scripts/ci/cleanup_merged_branches.py")
+WATCH_CHECK = load_mod("kit_pr_watch_check", "scripts/pr_watch_check.py")
 
 
 class AutopilotKitTests(unittest.TestCase):
@@ -1415,6 +1417,232 @@ class AutopilotKitTests(unittest.TestCase):
             out_mut, err_mut = PR_REV.run_agy_exec("agy", "review", snapshot_dir=snap, schema=schema, model="m", effort="medium", timeout_sec=600, runner=_mutating_runner)
             self.assertIsNone(out_mut)
             self.assertIn("read-only integrity violation", err_mut)
+
+    def test_doc_and_version_sync_fast_tracks_fail_closed(self) -> None:
+        base_policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        # Both new fast-tracks default to disabled (opt-in fail-closed)
+        self.assertFalse(MERGE_GATE.is_pure_doc_pr([{"filename": "docs/guide.md"}], base_policy, reported_count=1)[0])
+        self.assertFalse(
+            MERGE_GATE.is_pure_version_sync_pr([{"filename": "KIT_VERSION"}], base_policy, reported_count=1)[0]
+        )
+
+        # Cross-module fast-track action contract stays aligned
+        self.assertEqual(set(STATUS_CARD.FAST_TRACK_COPY), MERGE_GATE.FAST_TRACK_ACTIONS)
+        self.assertEqual(set(PR_REV._FAST_TRACK_LABELS), MERGE_GATE.FAST_TRACK_ACTIONS)
+        self.assertTrue(MERGE_GATE.FAST_TRACK_ACTIONS.issubset(WATCH_CHECK.NON_PAUSE_MARKER_STATUSES))
+
+        # 1) Pure non-instruction documentation fast-track
+        doc_pol = json.loads(json.dumps(base_policy))
+        doc_pol["merge_gate"]["auto_merge"]["fast_track_doc_pr"] = True
+        doc_pol["merge_gate"]["auto_merge"]["protected_paths"] = [".github/workflows/", ".autopilot/policy.json"]
+        ok_doc, reason_doc = MERGE_GATE.is_pure_doc_pr(
+            [{"filename": "README.md"}, {"filename": "docs/gh-bot-workflow.md"}], doc_pol, reported_count=2
+        )
+        self.assertTrue(ok_doc, reason_doc)
+        self.assertIn("pure doc PR", reason_doc)
+        for blocked_files in (
+            [{"filename": "AGENTS.md"}],
+            [{"filename": "CLAUDE.md"}],
+            [{"filename": "GEMINI.md"}],
+            [{"filename": "docs/prompts/review.md"}],
+            [{"filename": "docs/skills/intake.md"}],
+            [{"filename": "skills/demo/SKILL.md"}],
+            [{"filename": "docs/ok.md", "previous_filename": "AGENTS.md"}],
+            [{"filename": "docs/ok.md", "previous_filename": ".github/workflows/ci.yml"}],
+            [{"filename": "docs/ok.md"}, {"filename": "tools/golden_regression.py"}],
+            [{"filename": "../README.md"}],
+            [],
+        ):
+            self.assertFalse(MERGE_GATE.is_pure_doc_pr(blocked_files, doc_pol)[0], f"should reject {blocked_files}")
+        self.assertFalse(MERGE_GATE.is_pure_doc_pr([{"filename": "docs/a.md"}], doc_pol, reported_count=2)[0])
+        no_prot = json.loads(json.dumps(doc_pol))
+        no_prot["merge_gate"]["auto_merge"]["protected_paths"] = []
+        self.assertFalse(MERGE_GATE.is_pure_doc_pr([{"filename": "docs/a.md"}], no_prot, reported_count=1)[0])
+
+        # 2) Pure version-pin sync fast-track
+        vs_pol = json.loads(json.dumps(base_policy))
+        vs_pol["merge_gate"]["auto_merge"]["fast_track_version_sync"] = {
+            "enabled": True,
+            "required_files": [".autopilot/kit-version.json", "KIT_VERSION"],
+            "allowed_companion_files": ["README.md"],
+        }
+        self.assertTrue(
+            MERGE_GATE.is_pure_version_sync_pr(
+                [{"filename": ".autopilot/kit-version.json", "status": "modified"}], vs_pol, reported_count=1
+            )[0]
+        )
+        self.assertTrue(
+            MERGE_GATE.is_pure_version_sync_pr(
+                [
+                    {"filename": ".autopilot/KIT-VERSION.json", "status": "modified"},
+                    {"filename": "README.md", "status": "modified"},
+                ],
+                vs_pol,
+                reported_count=2,
+            )[0]
+        )
+        self.assertTrue(
+            MERGE_GATE.is_pure_version_sync_pr(
+                [{"filename": "KIT_VERSION", "status": "added"}], vs_pol, reported_count=1
+            )[0]
+        )
+        for bad_files in (
+            [{"filename": "README.md", "status": "modified"}],
+            [{"filename": ".autopilot/kit-version.json", "status": "removed"}],
+            [{"filename": ".autopilot/kit-version.json", "status": "renamed", "previous_filename": "old.json"}],
+            [{"filename": ".autopilot/kit-version.json", "previous_filename": "README.md"}],
+            [{"filename": ".autopilot/kit-version.json"}, {"filename": "tools/fetch_autopilot_kit.py"}],
+        ):
+            self.assertFalse(MERGE_GATE.is_pure_version_sync_pr(bad_files, vs_pol)[0], f"should reject {bad_files}")
+        self.assertFalse(
+            MERGE_GATE.is_pure_version_sync_pr([{"filename": "KIT_VERSION"}], vs_pol, reported_count=2)[0]
+        )
+        for bad_req in (
+            ["tools/fetch_autopilot_kit.py"],
+            ["scripts/bump.sh"],
+            [".github/workflows/ci.yml"],
+            [".autopilot/policy.json"],
+            [".autopilot/"],
+            [".env"],
+            [],
+        ):
+            cfg = json.loads(json.dumps(vs_pol))
+            cfg["merge_gate"]["auto_merge"]["fast_track_version_sync"]["required_files"] = bad_req
+            self.assertFalse(
+                MERGE_GATE.is_pure_version_sync_pr([{"filename": bad_req[0]}] if bad_req else [{"filename": "KIT_VERSION"}], cfg)[0],
+                f"should reject required_files={bad_req}",
+            )
+        for bad_comp in (["AGENTS.md"], ["tools/helper.py"], ["docs/prompts/p.md"]):
+            cfg = json.loads(json.dumps(vs_pol))
+            cfg["merge_gate"]["auto_merge"]["fast_track_version_sync"]["allowed_companion_files"] = bad_comp
+            self.assertFalse(
+                MERGE_GATE.is_pure_version_sync_pr([{"filename": "KIT_VERSION"}], cfg)[0],
+                f"should reject allowed_companion_files={bad_comp}",
+            )
+
+        # 3) Precedence: release > version-sync > doc
+        all_pol = json.loads(json.dumps(vs_pol))
+        all_pol["merge_gate"]["auto_merge"]["fast_track_doc_pr"] = True
+        self.assertEqual(
+            MERGE_GATE.evaluate_fast_track([{"filename": "VERSION"}, {"filename": "README.md"}], all_pol, reported_count=2)[0],
+            "release-fast-track",
+        )
+        self.assertEqual(
+            MERGE_GATE.evaluate_fast_track(
+                [{"filename": ".autopilot/kit-version.json"}, {"filename": "README.md"}], all_pol, reported_count=2
+            )[0],
+            "version-sync-fast-track",
+        )
+        self.assertEqual(
+            MERGE_GATE.evaluate_fast_track([{"filename": "README.md"}], all_pol, reported_count=1)[0],
+            "doc-fast-track",
+        )
+
+        # 4) run_autopilot skips AI review and posts the lane-specific marker for doc & version-sync fast-tracks
+        sha = "b" * 40
+        for expected_action, files_payload in (
+            ("doc-fast-track", [{"filename": "docs/guide.md", "additions": 3, "deletions": 1, "status": "modified"}]),
+            (
+                "version-sync-fast-track",
+                [
+                    {"filename": ".autopilot/kit-version.json", "additions": 2, "deletions": 2, "status": "modified"},
+                    {"filename": "README.md", "additions": 1, "deletions": 1, "status": "modified"},
+                ],
+            ),
+        ):
+            overview = {
+                "number": 42,
+                "title": "fast-track test",
+                "url": "https://github.com/Anc9/pr-autopilot-kit/pull/42",
+                "state": "OPEN",
+                "isDraft": False,
+                "headRefName": "chore/ft",
+                "headRefOid": sha,
+                "baseRefName": "main",
+                "isCrossRepository": False,
+                "author": {"login": "Anc9"},
+                "labels": [],
+                "changedFiles": len(files_payload),
+                "reviews": [],
+            }
+            gate_payload = {
+                **overview,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "statusCheckRollup": [
+                    {
+                        "__typename": "CheckRun",
+                        "workflowName": "PR Check",
+                        "name": "PR Gate (pr-gate)",
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS",
+                    }
+                ],
+            }
+            posted_statuses: list[str] = []
+            with (
+                mock.patch.object(PR_REV, "fetch_pr_overview", return_value=(overview, "")),
+                mock.patch.object(PR_REV.merge_gate, "fetch_pr_files", return_value=(files_payload, "")),
+                mock.patch.object(PR_REV, "_fetch_merge_gate_with_retry", return_value=(gate_payload, "")),
+                mock.patch.object(
+                    PR_REV,
+                    "post_idempotent_comment",
+                    side_effect=lambda _r, _p, _s, status, _b, **_kw: posted_statuses.append(status) or True,
+                ),
+                mock.patch.object(PR_REV.merge_gate, "execute_squash_merge", return_value=(True, "merged")),
+                mock.patch.object(PR_REV, "extract_git_archive_safe", side_effect=AssertionError("snapshot must be skipped")),
+                mock.patch.object(PR_REV, "run_agy_exec", side_effect=AssertionError("AI review must be skipped")),
+            ):
+                rc, res = PR_REV.run_autopilot(repo="Anc9/pr-autopilot-kit", policy=all_pol, pr_number=42)
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(res["status"], "merged")
+            self.assertEqual(res["review_action"], expected_action)
+            self.assertEqual(posted_statuses, [expected_action])
+
+            # 5) Status card round-trip & watch check non-pause treatment
+            st = STATUS_CARD.make_initial_state(42, head_sha=sha)
+            STATUS_CARD.apply_autopilot_end(st, {"status": "merged", "review_action": expected_action, "head_sha": sha})
+            self.assertTrue(st["fast_track"])
+            self.assertEqual(st["fast_track_kind"], expected_action)
+            self.assertIn(STATUS_CARD.FAST_TRACK_COPY[expected_action][0], st["headline"])
+            decoded = STATUS_CARD.decode_state(
+                f"{STATUS_CARD.card_marker(42)}\n<!-- pr-loop-state:{STATUS_CARD.encode_state(st)} -->", 42
+            )
+            self.assertIsNotNone(decoded)
+            self.assertEqual(decoded["fast_track_kind"], expected_action)
+
+            st_ready = STATUS_CARD.make_initial_state(42, head_sha=sha)
+            STATUS_CARD.apply_autopilot_end(
+                st_ready,
+                {"status": "ready-to-merge", "review_action": expected_action, "head_sha": sha, "blockers": ["auto_merge is disabled"]},
+            )
+            self.assertIn(STATUS_CARD.FAST_TRACK_COPY[expected_action][0], st_ready["stages"]["merge_gate"]["detail"])
+
+            watch_res, _ = WATCH_CHECK.evaluate_pr(
+                "Anc9/pr-autopilot-kit",
+                {
+                    **gate_payload,
+                    "comments": [
+                        {
+                            "author": {"login": "pr-reviewer[bot]"},
+                            "body": PR_REV.comment_marker(42, sha, expected_action),
+                            "createdAt": "2026-12-09T12:00:00Z",
+                        }
+                    ],
+                },
+                {},
+            )
+            self.assertEqual(watch_res["action"], "noop", watch_res)
+
+        # Legacy status card payload with fast_track=True and no fast_track_kind keeps release label
+        legacy = STATUS_CARD.make_initial_state(42, head_sha=sha)
+        legacy.pop("fast_track_kind")
+        legacy["fast_track"] = True
+        dec_legacy = STATUS_CARD.decode_state(
+            f"{STATUS_CARD.card_marker(42)}\n<!-- pr-loop-state:{STATUS_CARD.encode_state(legacy)} -->", 42
+        )
+        self.assertIsNotNone(dec_legacy)
+        self.assertEqual(STATUS_CARD._fast_track_label(dec_legacy), "纯发版快道")
 
 
 if __name__ == "__main__":

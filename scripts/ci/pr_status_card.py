@@ -33,6 +33,18 @@ VALID_STATES: frozenset[str] = frozenset({"ok", "run", "ready", "warn", "fail", 
 STAGE_KEYS: tuple[str, ...] = ("pr_check", "ai_review", "autofix", "merge_gate", "release_sync", "local_sync")
 ICONS: dict[str, str] = {"ok": "✅", "run": "🔄", "ready": "✅", "warn": "⚠️", "fail": "❌", "skip": "⏭️", "wait": "⏳"}
 CANCELLED_CONCLUSIONS: frozenset[str] = frozenset({"CANCELLED", "SKIPPED", "STALE"})
+FAST_TRACK_COPY: dict[str, tuple[str, str]] = {
+    "release-fast-track": ("纯发版快道", "纯发版 PR 跳过 AI 审阅"),
+    "version-sync-fast-track": ("纯版本同步快道", "纯版本文件同步 PR 跳过 AI 审阅"),
+    "doc-fast-track": ("纯说明文档快道", "纯说明文档 PR 跳过 AI 审阅"),
+}
+
+
+def _fast_track_label(state: dict[str, Any]) -> str:
+    kind = str(state.get("fast_track_kind") or "").strip().lower()
+    if kind in FAST_TRACK_COPY:
+        return FAST_TRACK_COPY[kind][0]
+    return "纯发版快道" if state.get("fast_track") else "快道"
 MAX_STATE_BYTES = 16384
 MAX_HISTORY = 12
 MAX_BLOCKERS = 2
@@ -132,6 +144,7 @@ def make_initial_state(pr_number: int, *, head_sha: str = "", max_autofix_rounds
         "merged": False,
         "merge_mode": "",
         "fast_track": False,
+        "fast_track_kind": "",
         "review_model": rm,
         "autofix_round": 0,
         "autofix_max": mr,
@@ -176,7 +189,8 @@ def decode_state(comment_body: str, expected_pr: int) -> dict[str, Any] | None:
     if not isinstance(obj, dict) or obj.get("schema") != SCHEMA_VERSION or obj.get("pr") != int(expected_pr):
         return None
     base = make_initial_state(expected_pr, head_sha=str(obj.get("head_sha") or ""), max_autofix_rounds=obj.get("autofix_max") or DEFAULT_MAX_ROUNDS, review_model=str(obj.get("review_model") or DEFAULT_MODEL), now_iso=str(obj.get("updated_at") or _iso_utc()))
-    base.update(merged=bool(obj.get("merged", False)), merge_mode=str(obj.get("merge_mode") or "")[:32], fast_track=bool(obj.get("fast_track", False)))
+    raw_ft_kind = str(obj.get("fast_track_kind") or "").strip().lower()
+    base.update(merged=bool(obj.get("merged", False)), merge_mode=str(obj.get("merge_mode") or "")[:32], fast_track=bool(obj.get("fast_track", False)), fast_track_kind=raw_ft_kind if raw_ft_kind in FAST_TRACK_COPY else "")
     if isinstance(obj.get("autofix_round"), int) and not isinstance(obj.get("autofix_round"), bool) and 0 <= obj["autofix_round"] <= 20:
         base["autofix_round"] = obj["autofix_round"]
     hs = str(obj.get("headline_state") or "wait")
@@ -242,6 +256,7 @@ def _finish(state: dict[str, Any], ts: str) -> bool:
     st = state["stages"]
     ls, rs, mg, af, rv, pc = (st[k]["state"] for k in ("local_sync", "release_sync", "merge_gate", "autofix", "ai_review", "pr_check"))
     tag = f" ({st['release_sync']['node_sub']})" if st["release_sync"]["node_sub"].startswith("v") else ""
+    ft_lbl = _fast_track_label(state)
     rules: list[tuple[bool, str, str]] = [
         (ls == "ok" and rs in {"ok", "skip"}, "ok", f"全链路闭环完成{tag}"),
         (ls == "warn", "warn", "已发版并同步，本地清理存在保留项/提醒"),
@@ -250,10 +265,10 @@ def _finish(state: dict[str, Any], ts: str) -> bool:
         (rs == "ok" and ls == "skip", "ok", f"已自动发版{tag}（未启用本地同步）"),
         (rs == "ok", "run", f"已发版{tag}，等待本地主仓同步"),
         (rs == "skip" and bool(state.get("merged")), "ok" if ls == "skip" else "run", "已合入（跳过自动发版）" if ls == "skip" else "已合入（跳过发版），等待本地同步"),
-        (bool(state.get("merged")) or mg == "ok", "run", f"{'纯发版快道已自动合入' if state.get('merge_mode') == 'fast-track' else ('已自动 Squash 合入' if state.get('merge_mode') == 'auto' else '已合入 main')}，等待自动发版归档"),
+        (bool(state.get("merged")) or mg == "ok", "run", f"{f'{ft_lbl}已自动合入' if state.get('merge_mode') == 'fast-track' else ('已自动 Squash 合入' if state.get('merge_mode') == 'auto' else '已合入 main')}，等待自动发版归档"),
         (af == "run", "run", "Auto-Fix 正在评估/执行自动修复"),
         (rv == "run", "run", "AI 只读审阅执行中"),
-        (mg == "ready", "ready", "纯发版快道 CI 已通过，等待点击合入" if state.get("fast_track") else "审阅与门禁已通过，等待点击合入"),
+        (mg == "ready", "ready", f"{ft_lbl} CI 已通过，等待点击合入" if state.get("fast_track") else "审阅与门禁已通过，等待点击合入"),
         (mg == "warn", "warn", f"需人工介入：{st['merge_gate']['badge']}"),
         (mg == "fail", "fail", f"合入门禁异常：{st['merge_gate']['badge']}"),
         (af == "warn" and "已推送" in st["autofix"]["badge"], "run", f"已推送第 {state['autofix_round']}/{state['autofix_max']} 轮自动修复，等待下一轮 CI"),
@@ -266,9 +281,10 @@ def _finish(state: dict[str, Any], ts: str) -> bool:
 
 
 def _set_review_action(state: dict[str, Any], action: str, rm: str, dur: str, rid: str, url: str, ts: str, *, suffix: str = "") -> None:
-    if action == "release-fast-track":
+    if action in FAST_TRACK_COPY:
         state["fast_track"] = True
-        _set(state, "ai_review", "skip", "快道跳过", "纯发版 PR 跳过 AI 审阅", meta="fast-track", rid=rid, url=url, ts=ts)
+        state["fast_track_kind"] = action
+        _set(state, "ai_review", "skip", "快道跳过", FAST_TRACK_COPY[action][1], meta="fast-track" if action == "release-fast-track" else action, rid=rid, url=url, ts=ts)
     elif action in {"submitted", "reused"}:
         _set(state, "ai_review", "ok", "APPROVED", f"reviewer[bot] ({rm}) · {action}{suffix}", sub=dur or "APPROVED", meta=dur or action, rid=rid, url=url, ts=ts)
     elif action == "skipped":
@@ -289,7 +305,7 @@ def _reset_stale_autofix(state: dict[str, Any], sha: str, ts: str, *, force: boo
 
 
 def _reset_for_new_head(state: dict[str, Any], sha: str, ts: str) -> None:
-    state["fast_track"], state["blockers"] = False, []
+    state["fast_track"], state["fast_track_kind"], state["blockers"] = False, "", []
     _set(state, "ai_review", "wait", "待复审", f"新提交 {sha[:7]} 等待 reviewer[bot] ({state['review_model']})", meta="", started="", ts=ts)
     _set(state, "merge_gate", "wait", "待评估", "等待新提交审阅与门禁评估", meta="", ts=ts)
     _reset_stale_autofix(state, sha, ts)
@@ -422,11 +438,14 @@ def apply_autopilot_end(state: dict[str, Any], result: dict[str, Any] | None, *,
     rmeta = f"{state['autofix_round']}/{state['autofix_max']}"
 
     if status == "merged":
+        is_ft = action in FAST_TRACK_COPY
         state["merged"], state["blockers"] = True, []
-        state["merge_mode"] = "fast-track" if action == "release-fast-track" else "auto"
-        state["fast_track"] = action == "release-fast-track"
+        state["merge_mode"] = "fast-track" if is_ft else "auto"
+        state["fast_track"] = is_ft
+        state["fast_track_kind"] = action if is_ft else ""
         _set_review_action(state, action, rm, rev_dur, run_id, run_url, ts, suffix=" · 0 P0")
-        _set(state, "merge_gate", "ok", "已自动合入", f"{'纯发版快道' if state['fast_track'] else '全部门禁与护栏通过，自动'} Squash 合入 (--match-head-commit)", sub="快道合入" if state["fast_track"] else "自动合入", meta=res_head[:7] or "—", rid=run_id, url=run_url, ts=ts)
+        ft_lbl = _fast_track_label(state)
+        _set(state, "merge_gate", "ok", "已自动合入", f"{ft_lbl if is_ft else '全部门禁与护栏通过，自动'} Squash 合入 (--match-head-commit)", sub="快道合入" if is_ft else "自动合入", meta=res_head[:7] or "—", rid=run_id, url=run_url, ts=ts)
         _settle_autofix_on_pass(state, rmeta, ts, f"经 {state['autofix_round']} 轮有界自动修复后通过门禁并合入")
         _log(state, ts, "PR Autopilot", "ok", f"merged ({action or 'auto'}, {res_head[:7]})", run_id, run_url)
     elif status == "autofix-pushed":
@@ -445,7 +464,8 @@ def apply_autopilot_end(state: dict[str, Any], result: dict[str, Any] | None, *,
         first = blockers[0] if blockers else reason or "manual-merge-required"
         _set_review_action(state, action, rm, rev_dur, run_id, run_url, ts)
         _settle_autofix_on_pass(state, rmeta, ts, f"经 {state['autofix_round']} 轮有界自动修复后通过审阅与门禁")
-        _set(state, "merge_gate", "ready", "待点合入", f"已通过 CI、AI 审阅与门禁，直接点击合入即可 · {first}", sub="待点合入", meta="ready-to-merge", rid=run_id, url=run_url, ts=ts)
+        mg_detail = f"{_fast_track_label(state)} CI 与门禁已通过，直接点击合入即可 · {first}" if state.get("fast_track") else f"已通过 CI、AI 审阅与门禁，直接点击合入即可 · {first}"
+        _set(state, "merge_gate", "ready", "待点合入", mg_detail, sub="待点合入", meta="ready-to-merge", rid=run_id, url=run_url, ts=ts)
         _log(state, ts, "PR Autopilot", "ready", f"ready-to-merge ({reason or 'manual-confirm'})", run_id, run_url)
     elif status == "dry-run-ready":
         state["blockers"] = []

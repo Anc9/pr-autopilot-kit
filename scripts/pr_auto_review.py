@@ -2,7 +2,9 @@
 """Unattended PR read-only review, bounded auto-fix, & fail-closed autopilot.
 
 Runs strictly from trusted `main` (via `.github/workflows/pr-autopilot.yml` `workflow_run`):
-- Pure release PRs (`release.allowed_files` incl. `VERSION`/`CHANGELOG.md`) skip AI review.
+- Deterministic fast-track PRs skip AI review when explicitly enabled in policy: pure release PRs
+  (`release.allowed_files` incl. `VERSION`/`CHANGELOG.md`), pure version-pin sync PRs
+  (`auto_merge.fast_track_version_sync`), and pure non-instruction doc PRs (`auto_merge.fast_track_doc_pr`).
 - Ordinary PRs run 1-round SHA-idempotent read-only AI review (`agy` or `codex`) on a clean
   `git archive` snapshot with strict JSON Schema + file/line evidence validation.
 - Same-repo non-protected `ci-failed` or `P0` `CHANGES_REQUESTED` triggers bounded auto-fix
@@ -48,6 +50,11 @@ ALLOWED_FINDING_KEYS = frozenset({"severity", "category", "path", "line", "title
 ALLOWED_PAYLOAD_KEYS = frozenset({"verdict", "summary", "blocking_findings", "advisory_notes"})
 PR_OVERVIEW_FIELDS = "number,title,url,state,isDraft,headRefName,headRefOid,baseRefName,isCrossRepository,author,labels,changedFiles,reviews"
 CANCELLED_CONCLUSIONS = frozenset({"CANCELLED", "SKIPPED", "STALE"})
+_FAST_TRACK_LABELS: dict[str, str] = {
+    "release-fast-track": "纯发版快道",
+    "version-sync-fast-track": "纯版本文件同步快道",
+    "doc-fast-track": "纯说明文档快道",
+}
 
 
 def _is_positive_int(val: Any) -> bool:
@@ -879,12 +886,19 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
             return _run_autofix("ci-failed", base_blk, pf_list, log_txt)
         return _pause("ci-failed", [base_blk])
 
-    fast_track, ft_reason = False, ""
-    if am_cfg.get("fast_track_release_pr") is True and (pf0 := _get_files()[0]) is not None:
-        fast_track, ft_reason = merge_gate.is_pure_release_pr(pf0, policy, reported_count=pr_meta.get("changedFiles"))
+    vs_cfg = am_cfg.get("fast_track_version_sync")
+    fast_track_enabled = (
+        am_cfg.get("fast_track_release_pr") is True
+        or am_cfg.get("fast_track_doc_pr") is True
+        or (isinstance(vs_cfg, dict) and vs_cfg.get("enabled") is True)
+    )
+    ft_action, ft_reason = "", ""
+    if fast_track_enabled and (pf0 := _get_files()[0]) is not None:
+        ft_action, ft_reason = merge_gate.evaluate_fast_track(pf0, policy, reported_count=pr_meta.get("changedFiles"))
+    fast_track = bool(ft_action)
 
     existing = find_existing_bot_review(pr_meta.get("reviews"), head_sha, bot_login=bot_login) if bool(rev_cfg.get("idempotent_by_head_sha", True)) else None
-    review_state, review_action, submitted_body = existing, ("release-fast-track" if fast_track else ("reused" if existing else "skipped")), ""
+    review_state, review_action, submitted_body = existing, (ft_action if fast_track else ("reused" if existing else "skipped")), ""
     if not fast_track and not skip_review and existing is None:
         pr_author = str(((pr_meta.get("author") or {}).get("login")) or "").strip().lower()
         if pr_author in _reviewer_logins(bot_login):
@@ -960,8 +974,9 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
     remove_label_if_present(repo, pr_number, existing_guard_labels, esc_label, runner=runner)
     remove_label_if_present(repo, pr_number, existing_guard_labels, ready_label, runner=runner)
     if fast_track:
-        ft_body = f"{comment_marker(pr_number, head_sha, 'release-fast-track')}\n### PR Autopilot 纯发版快道：`release-fast-track` (`{head_sha[:12]}`)\n\n已确认为纯发版 PR（{ft_reason}），按策略跳过 AI 审阅；`PR Check` 全部通过（`{gate_v['checks_passed']}/{gate_v['checks_total']}`），即将执行 Squash 自动合入（`--match-head-commit`）。\n"
-        post_idempotent_comment(repo, pr_number, head_sha, "release-fast-track", ft_body, bot_role=reviewer_role, runner=runner)
+        ft_label = _FAST_TRACK_LABELS.get(ft_action, "快道")
+        ft_body = f"{comment_marker(pr_number, head_sha, ft_action)}\n### PR Autopilot {ft_label}：`{ft_action}` (`{head_sha[:12]}`)\n\n已确认命中{ft_label}（{ft_reason}），按策略跳过 AI 审阅；`PR Check` 全部通过（`{gate_v['checks_passed']}/{gate_v['checks_total']}`），即将执行 Squash 自动合入（`--match-head-commit`）。\n"
+        post_idempotent_comment(repo, pr_number, head_sha, ft_action, ft_body, bot_role=reviewer_role, runner=runner)
     merged, merge_msg = merge_gate.execute_squash_merge(repo, pr_number, head_sha)
     if not merged:
         return _fail("merge-error", [f"Squash merge failed: {merge_msg}"])
