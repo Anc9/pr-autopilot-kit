@@ -275,6 +275,33 @@ def _set_review_action(state: dict[str, Any], action: str, rm: str, dur: str, ri
         _set(state, "ai_review", "skip", "手动跳过", "workflow_dispatch --skip-review", sub="跳过", meta="skip-review", rid=rid, url=url, ts=ts)
 
 
+def _reset_stale_autofix(state: dict[str, Any], sha: str, ts: str, *, force: bool = False) -> None:
+    af = state["stages"]["autofix"]
+    if not force and af["state"] == "warn" and "已推送" in af["badge"]:
+        return
+    if not force and af["state"] == "wait":
+        return
+    rm_cur = f"{state['autofix_round']}/{state['autofix_max']}"
+    detail = f"新提交 {sha[:7]} 尚未触发自动修复 ({rm_cur})" if sha else f"当前提交尚未触发自动修复 ({rm_cur})"
+    _set(state, "autofix", "wait", "未触发", detail, sub=rm_cur, meta=rm_cur, started="", ts=ts)
+    af["run_id"] = ""
+    af["run_url"] = ""
+
+
+def _reset_for_new_head(state: dict[str, Any], sha: str, ts: str) -> None:
+    state["fast_track"], state["blockers"] = False, []
+    _set(state, "ai_review", "wait", "待复审", f"新提交 {sha[:7]} 等待 reviewer[bot] ({state['review_model']})", meta="", started="", ts=ts)
+    _set(state, "merge_gate", "wait", "待评估", "等待新提交审阅与门禁评估", meta="", ts=ts)
+    _reset_stale_autofix(state, sha, ts)
+
+
+def _settle_autofix_on_pass(state: dict[str, Any], rmeta: str, ts: str, converged_detail: str) -> None:
+    if state["autofix_round"] > 0:
+        _set(state, "autofix", "ok", f"已收敛 {rmeta}", converged_detail, meta=rmeta, ts=ts)
+    elif state["stages"]["autofix"]["state"] != "wait":
+        _reset_stale_autofix(state, state.get("head_sha") or "", ts, force=True)
+
+
 def apply_pr_check(state: dict[str, Any], *, head_sha: str, linux_result: str, win_result: str, duration_sec: int | None = None, job_notes: str = "", run_id: str = "", run_url: str = "", now_iso: str = "") -> bool:
     ts, sha = now_iso or _iso_utc(), _clean_sha(head_sha)
     lres = (linux_result or "unknown").strip().lower()
@@ -286,9 +313,7 @@ def apply_pr_check(state: dict[str, Any], *, head_sha: str, linux_result: str, w
     if sha and not state.get("merged"):
         state["head_sha"] = sha
         if prev and prev != sha:
-            state["fast_track"], state["blockers"] = False, []
-            _set(state, "ai_review", "wait", "待复审", f"新提交 {sha[:7]} 等待 reviewer[bot] ({state['review_model']})", meta="", started="", ts=ts)
-            _set(state, "merge_gate", "wait", "待评估", "等待新提交审阅与门禁评估", meta="", ts=ts)
+            _reset_for_new_head(state, sha, ts)
     dur = _fmt_dur(duration_sec)
     parts = ([f"linux-verify: {lres}", f"windows-smoke: {wres}"] if has_win else [f"verify: {lres}"]) + [f"pr-gate: {'success' if gate_ok else 'failure'}"]
     if job_notes:
@@ -307,8 +332,11 @@ def apply_autopilot_start(state: dict[str, Any], *, head_sha: str = "", pr_check
     if state.get("merged") or conc in CANCELLED_CONCLUSIONS:
         return False
     ts, sha = now_iso or _iso_utc(), _clean_sha(head_sha)
+    prev = state.get("head_sha") or ""
     if sha:
         state["head_sha"] = sha
+        if prev and prev != sha:
+            _reset_for_new_head(state, sha, ts)
     if rm := _tok(review_model, 48):
         state["review_model"] = rm
     rm_cur = f"{state['autofix_round']}/{state['autofix_max']}"
@@ -399,8 +427,7 @@ def apply_autopilot_end(state: dict[str, Any], result: dict[str, Any] | None, *,
         state["fast_track"] = action == "release-fast-track"
         _set_review_action(state, action, rm, rev_dur, run_id, run_url, ts, suffix=" · 0 P0")
         _set(state, "merge_gate", "ok", "已自动合入", f"{'纯发版快道' if state['fast_track'] else '全部门禁与护栏通过，自动'} Squash 合入 (--match-head-commit)", sub="快道合入" if state["fast_track"] else "自动合入", meta=res_head[:7] or "—", rid=run_id, url=run_url, ts=ts)
-        if state["autofix_round"] > 0:
-            _set(state, "autofix", "ok", f"已收敛 {rmeta}", f"经 {state['autofix_round']} 轮有界自动修复后通过门禁并合入", meta=rmeta, ts=ts)
+        _settle_autofix_on_pass(state, rmeta, ts, f"经 {state['autofix_round']} 轮有界自动修复后通过门禁并合入")
         _log(state, ts, "PR Autopilot", "ok", f"merged ({action or 'auto'}, {res_head[:7]})", run_id, run_url)
     elif status == "autofix-pushed":
         trig = str(result.get("trigger") or "unknown").strip()
@@ -417,13 +444,13 @@ def apply_autopilot_end(state: dict[str, Any], result: dict[str, Any] | None, *,
         state["blockers"] = blockers
         first = blockers[0] if blockers else reason or "manual-merge-required"
         _set_review_action(state, action, rm, rev_dur, run_id, run_url, ts)
-        if state["autofix_round"] > 0:
-            _set(state, "autofix", "ok", f"已收敛 {rmeta}", f"经 {state['autofix_round']} 轮有界自动修复后通过审阅与门禁", meta=rmeta, ts=ts)
+        _settle_autofix_on_pass(state, rmeta, ts, f"经 {state['autofix_round']} 轮有界自动修复后通过审阅与门禁")
         _set(state, "merge_gate", "ready", "待点合入", f"已通过 CI、AI 审阅与门禁，直接点击合入即可 · {first}", sub="待点合入", meta="ready-to-merge", rid=run_id, url=run_url, ts=ts)
         _log(state, ts, "PR Autopilot", "ready", f"ready-to-merge ({reason or 'manual-confirm'})", run_id, run_url)
     elif status == "dry-run-ready":
         state["blockers"] = []
         _set_review_action(state, action, rm, rev_dur, run_id, run_url, ts)
+        _settle_autofix_on_pass(state, rmeta, ts, f"经 {state['autofix_round']} 轮有界自动修复后通过审阅与门禁")
         _set(state, "merge_gate", "warn", "dry-run 就绪", "满足全部门禁与护栏（dry-run 未执行合入）", sub="dry-run", rid=run_id, url=run_url, ts=ts)
         _log(state, ts, "PR Autopilot", "warn", f"dry-run-ready ({action})", run_id, run_url)
     elif status == "dry-run-autofix":

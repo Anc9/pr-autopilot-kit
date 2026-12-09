@@ -1209,6 +1209,39 @@ class AutopilotKitTests(unittest.TestCase):
         self.assertIn("-c credential.helper=", joined)
         self.assertIn("core.askPass=", joined)
 
+    def test_status_card_resets_stale_autofix_on_new_head(self) -> None:
+        sha1, sha2, sha3 = "1" * 40, "2" * 40, "3" * 40
+        st = STATUS_CARD.make_initial_state(94, head_sha=sha1)
+        STATUS_CARD.apply_autopilot_start(st, head_sha=sha1, pr_check_conclusion="failure", run_id="100", run_url="https://github.com/Acme/demo/actions/runs/100")
+        STATUS_CARD.apply_autopilot_end(st, {"status": "needs-human", "reason": "autofix-error", "head_sha": sha1, "blockers": ["boom"]}, run_id="100", run_url="https://github.com/Acme/demo/actions/runs/100")
+        self.assertEqual((st["stages"]["autofix"]["state"], st["autofix_round"]), ("fail", 0))
+        hist_before = len(st["history"])
+
+        # New commit pushed via apply_pr_check clears stale fail state & old run link while preserving history
+        STATUS_CARD.apply_pr_check(st, head_sha=sha2, linux_result="success", win_result="success")
+        af = st["stages"]["autofix"]
+        self.assertEqual((af["state"], af["badge"], af["node_sub"], af["run_id"], af["run_url"]), ("wait", "未触发", "0/2", "", ""))
+        self.assertGreater(len(st["history"]), hist_before)
+
+        # New commit pushed directly via apply_autopilot_start also clears stale fail (keeping round count)
+        STATUS_CARD.apply_autopilot_end(st, {"status": "needs-human", "reason": "autofix-rejected", "round": 1, "head_sha": sha2, "blockers": ["no changes"]})
+        self.assertEqual((st["stages"]["autofix"]["state"], st["autofix_round"]), ("fail", 1))
+        STATUS_CARD.apply_autopilot_start(st, head_sha=sha3, pr_check_conclusion="success")
+        self.assertEqual((st["stages"]["autofix"]["state"], st["stages"]["autofix"]["node_sub"], st["stages"]["merge_gate"]["state"]), ("wait", "1/2", "wait"))
+
+        # Negative case: in-flight autofix-pushed warn badge stays visible when the pushed fix commit runs CI
+        st_push = STATUS_CARD.make_initial_state(95, head_sha=sha1)
+        STATUS_CARD.apply_autopilot_end(st_push, {"status": "autofix-pushed", "trigger": "ci-failed", "round": 1, "head_sha": sha1, "fix_sha": sha2})
+        STATUS_CARD.apply_pr_check(st_push, head_sha=sha2, linux_result="success", win_result="success")
+        self.assertEqual((st_push["stages"]["autofix"]["state"], st_push["stages"]["autofix"]["badge"]), ("warn", "已推送 1/2"))
+
+        # Same-head recovery (e.g. card upgraded after stale 0/2 failure) resets autofix to wait on pass/merge
+        for pass_status in ("ready-to-merge", "dry-run-ready", "merged"):
+            st_same = STATUS_CARD.make_initial_state(96, head_sha=sha1)
+            STATUS_CARD.apply_autopilot_end(st_same, {"status": "needs-human", "reason": "autofix-error", "head_sha": sha1, "blockers": ["old"]})
+            STATUS_CARD.apply_autopilot_end(st_same, {"status": pass_status, "review_action": "submitted", "head_sha": sha1})
+            self.assertEqual((st_same["stages"]["autofix"]["state"], st_same["stages"]["autofix"]["badge"]), ("wait", "未触发"), pass_status)
+
 
 if __name__ == "__main__":
     unittest.main()

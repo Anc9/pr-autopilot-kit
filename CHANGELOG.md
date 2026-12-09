@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-09
+
+### Fixed
+- 修复 `scripts/ci/pr_status_card.py` 在 PR 推送新 `head_sha` 后遗留旧提交 `Auto-Fix` 节点状态（如 `0/2 ❌ 修复失败`）的问题：`apply_pr_check()` 与 `apply_autopilot_start()` 检测到 `head_sha` 变更时通过 `_reset_for_new_head()` / `_reset_stale_autofix()` 将非 `已推送` 等待重跑的旧 `autofix` 状态复位为 `wait`（`未触发`）并清空旧 `run_id` / `run_url`（保留 `autofix_round / autofix_max` 与 `history`）；同时在 `merged`、`ready-to-merge`、`dry-run-ready` 收口时通过 `_settle_autofix_on_pass()` 清理 `autofix_round == 0` 下残留的非 `wait` 状态，并在 `tests/test_autopilot_kit.py` 补充对应离线回归单测。
+
 ## [1.3.2] - 2026-12-09
 
 ### Fixed
