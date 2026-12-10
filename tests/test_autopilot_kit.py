@@ -1457,12 +1457,18 @@ class AutopilotKitTests(unittest.TestCase):
                 out, rerr = PR_REV.run_agy_exec("agy", "review", snapshot_dir=snap, schema=schema, model="m", effort="medium", timeout_sec=600, runner=_retry_runner, clock_fn=lambda: next(ticks))
             self.assertEqual((out, rerr), (verdict_obj, ""))
             self.assertEqual(len(seen_cmds), 2)
-            self.assertEqual(seen_settings, [{"permissions": {"deny": ["command(*)"]}}] * 2)
+            expected_deny = json.loads(PR_REV._build_headless_review_settings(snap))
+            deny_rules = expected_deny["permissions"]["deny"]
+            for req_rule in ("command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)", f"read_file({(snap.resolve() / '.git').as_posix()})", "read_file(.git)"):
+                self.assertIn(req_rule, deny_rules)
+            self.assertEqual(seen_settings, [expected_deny] * 2)
+            self.assertIn("NO `.git` directory", seen_cmds[0][-1])
             self.assertIn("--mode", seen_cmds[0])
             self.assertEqual(seen_cmds[0][seen_cmds[0].index("--mode") + 1], "plan")
             self.assertIn("--sandbox", seen_cmds[0])
             self.assertEqual(seen_cmds[1][seen_cmds[1].index("--print-timeout") + 1], "400s")
             self.assertIn("Previous read-only attempt", seen_cmds[1][-1])
+            self.assertIn("`.git/`", seen_cmds[1][-1])
             self.assertIn("cid=cid-rev-1", err_buf.getvalue())
 
             # 3) Skips retry when remaining wall-clock budget < 60s

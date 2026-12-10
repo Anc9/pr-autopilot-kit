@@ -779,7 +779,26 @@ _RETRYABLE_AGY_OUTPUT_PREFIXES: tuple[str, ...] = (
     "agy print produced empty stdout",
     "agy print response missing dict `structured_output`",
 )
-_HEADLESS_DENY_SETTINGS = json.dumps({"permissions": {"deny": ["command(*)"]}})
+_HEADLESS_BASE_DENY_RULES: tuple[str, ...] = (
+    "command(*)",
+    "write_file(*)",
+    "read_url(*)",
+    "execute_url(*)",
+    "download_url(*)",
+    "mcp(*)",
+)
+_HEADLESS_DENY_SETTINGS = json.dumps({"permissions": {"deny": list(_HEADLESS_BASE_DENY_RULES)}})
+
+
+def _build_headless_review_settings(snapshot_dir: Path) -> str:
+    """Build session-scoped read-only CLI deny rules so headless `plan` avoids print-mode soft-deny aborts."""
+    rules: list[str] = list(_HEADLESS_BASE_DENY_RULES)
+    for base in (snapshot_dir, snapshot_dir.resolve()):
+        rule = f"read_file({(base / '.git').as_posix()})"
+        if rule not in rules:
+            rules.append(rule)
+    rules.append("read_file(.git)")
+    return json.dumps({"permissions": {"deny": rules}})
 
 
 def _extract_agy_json_envelope(raw_text: str, stderr_text: str = "") -> tuple[dict[str, Any] | None, str]:
@@ -857,9 +876,9 @@ def run_agy_exec(agy_bin: str, prompt: str, *, snapshot_dir: Path, schema: dict[
         sp, pp, cfg_p = tmp / "review-schema.json", tmp / "review-prompt.md", tmp / "agy-settings.json"
         sp.write_text(json.dumps(schema, indent=2), encoding="utf-8", newline="\n")
         pp.write_text(prompt, encoding="utf-8", newline="\n")
-        # Explicitly deny shell commands so headless `plan` returns a tool error
+        # Explicitly deny non-read-only tools and `.git` reads so headless `plan` returns a tool error
         # instead of auto-denying an interactive prompt and exiting rc=0 without structured_output.
-        cfg_p.write_text(_HEADLESS_DENY_SETTINGS, encoding="utf-8", newline="\n")
+        cfg_p.write_text(_build_headless_review_settings(snapshot_dir), encoding="utf-8", newline="\n")
         tsec = max(30, int(timeout_sec))
         deadline = clock_fn() + tsec
         last_err = ""
@@ -867,10 +886,11 @@ def run_agy_exec(agy_bin: str, prompt: str, *, snapshot_dir: Path, schema: dict[
             remaining = tsec if attempt == 1 else int(deadline - clock_fn())
             if attempt > 1 and remaining < 60:
                 return None, f"{last_err} (retry skipped: only {max(0, remaining)}s remaining)"
-            retry_hint = " Previous read-only attempt returned no structured JSON object; do NOT call any shell/command tool and emit ONLY the final JSON object matching the schema." if attempt > 1 else ""
+            retry_hint = " Previous read-only attempt returned no structured JSON object (or hit a permission soft-deny); do NOT call any shell/command/write/web/MCP tool, do NOT read `.git/` or any path outside the snapshot workspace, and emit ONLY the final JSON object matching the schema." if attempt > 1 else ""
             msg = (
                 f"Read and follow the complete PR review instructions in {pp}. "
-                "Strict read-only mode: use ONLY built-in file read/search tools; NEVER call Bash/shell/command tools (even read-only commands) and do not modify, create, or delete any files. "
+                "Strict read-only mode: use ONLY built-in file read/search tools; NEVER call Bash/shell/command, write/edit, web, or MCP tools, and do not modify, create, or delete any files. "
+                "The workspace is an isolated `git archive` source snapshot with NO `.git` directory or commit history; inspect ONLY source files inside this workspace (plus the prompt file above) and NEVER read `.git/` or any external path. "
                 f"Budget: focus only on high-risk changed files (at most ~25 targeted file reads / <= 10 turns) and emit your final JSON verdict well within {max(30, remaining - 90)}s.{retry_hint}"
             )
             cmd = _pr_autofix._build_agy_cmd(agy_bin, mode="plan", model=model, effort=effort, add_dir=tmp, settings_path=cfg_p, timeout_sec=remaining, print_msg=msg, schema_path=sp)

@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [1.7.2] - 2026-12-10
+
+### Fixed
+- 修复 `scripts/pr_auto_review.py` 无头只读 `agy` 审阅在遇到疑似分支分叉/版本回退 diff 时，尝试调用 `read_file("<snapshot>/.git/logs/HEAD")` 触发 `print` 模式 `soft-deny`（`denied=[read_file:ReadFile]`），进而取消同批并行调用并以空 `response` / 缺失 `structured_output` 提前退出（`reviewer-error`）的问题：新增 `_build_headless_review_settings(snapshot_dir)`，将 `--settings` 显式拒绝规则扩展为 `command(*)`、`write_file(*)`、`read_url(*)`、`execute_url(*)`、`download_url(*)`、`mcp(*)` 及快照 `.git` 绝对/相对路径 `read_file(...)`；同时在 `run_agy_exec()` 首轮 prompt 与重试提示中明确声明工作区为 `git archive` 导出的无 `.git` 纯源码快照，禁止读取 `.git/` 及快照外路径，并同步更新 `tests/test_autopilot_kit.py` 断言。
+
 ## [1.7.1] - 2026-12-10
 
 ### Fixed
