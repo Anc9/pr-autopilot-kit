@@ -1177,6 +1177,18 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
     if wf_conclusion in CANCELLED_CONCLUSIONS:
         _clear_in_progress_on_exit()
         return 0, {"status": "skipped", "pr": pr_number, "reason": f"PR Check conclusion={wf_conclusion}"}
+
+    rel_forbid, rel_forbid_err = merge_gate.resolve_forbid_release_in_feature_pr(policy)
+    if rel_forbid is None:
+        return _pause("guardrail-blocked", [rel_forbid_err])
+    if rel_forbid:
+        pf_rel, pf_rel_err = _get_files()
+        if pf_rel is None:
+            return _pause("guardrail-blocked", [f"failed to fetch PR files for release-file guard (fail-closed): {pf_rel_err}"])
+        rel_ok, rel_hits, rel_blockers = merge_gate.evaluate_feature_pr_release_files(pf_rel, policy, reported_count=pr_meta.get("changedFiles"))
+        if not rel_ok:
+            return _pause("guardrail-blocked", rel_blockers, release_file_hits=rel_hits)
+
     if wf_conclusion != "SUCCESS":
         base_blk = f"PR Check did not succeed (conclusion={wf_conclusion or 'UNKNOWN'}); AI review skipped."
         if af_enabled and "ci-failed" in af_triggers:

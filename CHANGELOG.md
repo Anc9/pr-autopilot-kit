@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-10
+
+### Features
+- 新增可选且默认关闭（fail-closed）的普通 PR 版本文件防夹带开关 **`release.forbid_in_feature_pr`**，防止启用合入后自动发版的仓库因旧基线覆盖或手工改动在非纯发版 PR 中夹带 `VERSION` / `CHANGELOG.md`：
+  - `scripts/merge_gate.py` 抽离 `_release_allowed_set()` 并新增 `resolve_forbid_release_in_feature_pr()`、`evaluate_feature_pr_release_files()` 与离线 CLI 模式 `--check-feature-release-files`（支持 `--policy`、`--base-ref`、`--repo-root`、`--json`，解析 `git -c core.quotepath=false diff --name-status -z <base-ref>...HEAD` 含重命名/复制记录）；非纯发版 PR 触及 `VERSION` / `CHANGELOG.md`（大小写无关、覆盖 `previous_filename` 双端点与截断列表）时返回硬阻塞及 `git checkout origin/<default_branch> -- ...` 恢复提示，并在 `evaluate_auto_merge_guardrails()` 中以 `manual_merge_only=False` 输出 `release_file_hits`；普通 PR 单独修改 `README.md` 及仅改 `release.allowed_files` 的纯发版 PR 正常放行。
+  - `scripts/pr_auto_review.py` 在 `ci-failed` 自动修复与 AI 只读审阅之前前置校验 `evaluate_feature_pr_release_files()`，命中即暂停并返回 `guardrail-blocked`，避免浪费自动修复或审阅额度。
+  - `templates/.github/workflows/pr-check.yml` 补充 `Guard against release files in feature PRs` 步骤，`.autopilot/policy.json`、`config/policy.example.json` 与 `README.md` 同步补充字段及说明，`tests/test_autopilot_kit.py` 新增 `test_forbid_release_files_in_feature_pr` 覆盖正负向策略、Autopilot 短路与真实临时 Git 仓库 CLI 检查。
+
 ## [1.7.2] - 2026-12-10
 
 ### Fixed

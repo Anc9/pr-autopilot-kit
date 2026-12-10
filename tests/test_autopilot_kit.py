@@ -2087,6 +2087,178 @@ class AutopilotKitTests(unittest.TestCase):
             else:
                 shutil.rmtree(td, onerror=_handle_remove_error)
 
+    def test_forbid_release_files_in_feature_pr(self) -> None:
+        import shutil
+        import stat
+        import time
+
+        base_policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        mixed = [
+            {"filename": "app/main.py", "additions": 3, "deletions": 1},
+            {"filename": "VERSION", "additions": 1, "deletions": 1},
+            {"filename": "CHANGELOG.md", "additions": 2, "deletions": 0},
+        ]
+        # Disabled by default
+        self.assertEqual(MERGE_GATE.evaluate_feature_pr_release_files(mixed, base_policy, reported_count=3), (True, [], []))
+        omitted = json.loads(json.dumps(base_policy))
+        omitted["release"].pop("forbid_in_feature_pr", None)
+        self.assertEqual(MERGE_GATE.resolve_forbid_release_in_feature_pr(omitted), (False, ""))
+
+        # Invalid non-bool config fails closed
+        for bad_val in ("true", 1, None, []):
+            bad_pol = json.loads(json.dumps(base_policy))
+            bad_pol["release"]["forbid_in_feature_pr"] = bad_val
+            ok_bad, _, bl_bad = MERGE_GATE.evaluate_feature_pr_release_files([{"filename": "app/main.py"}], bad_pol)
+            self.assertFalse(ok_bad, f"bad_val={bad_val!r}")
+            self.assertTrue(any("expected boolean" in b for b in bl_bad))
+
+        pol = json.loads(json.dumps(base_policy))
+        pol["release"]["forbid_in_feature_pr"] = True
+        pol["merge_gate"]["auto_merge"]["fast_track_release_pr"] = False
+
+        # Pure feature PR (incl. README.md) and standalone pure release PR are allowed
+        self.assertTrue(
+            MERGE_GATE.evaluate_feature_pr_release_files(
+                [{"filename": "app/main.py"}, {"filename": "README.md"}], pol, reported_count=2
+            )[0]
+        )
+        self.assertTrue(
+            MERGE_GATE.evaluate_feature_pr_release_files(
+                [{"filename": "VERSION"}, {"filename": "CHANGELOG.md"}, {"filename": "README.md"}], pol, reported_count=3
+            )[0]
+        )
+        self.assertTrue(MERGE_GATE.evaluate_feature_pr_release_files([], pol, allow_empty=True)[0])
+
+        # Mixed PRs (including case variation & rename endpoints) and truncated lists are hard-blocked
+        ok_mix, hits_mix, bl_mix = MERGE_GATE.evaluate_feature_pr_release_files(mixed, pol, reported_count=3)
+        self.assertFalse(ok_mix)
+        self.assertEqual(hits_mix, ["CHANGELOG.md", "VERSION"])
+        self.assertIn("git checkout origin/main -- CHANGELOG.md VERSION", bl_mix[0])
+        for bad_files in (
+            [{"filename": "app/main.py"}, {"filename": "version"}],
+            [{"filename": "app/main.py"}, {"filename": "VERSION.bak", "previous_filename": "VERSION"}],
+            [{"filename": "docs/a.md"}, {"filename": "CHANGELOG.md", "previous_filename": "notes.md"}],
+        ):
+            self.assertFalse(MERGE_GATE.evaluate_feature_pr_release_files(bad_files, pol)[0], bad_files)
+        self.assertFalse(MERGE_GATE.evaluate_feature_pr_release_files([{"filename": "app/main.py"}], pol, reported_count=2)[0])
+
+        # Guardrails mark violation as hard blocker (manual_merge_only=False)
+        meta = {"baseRefName": "main", "isCrossRepository": False, "labels": [], "changedFiles": 3}
+        gv = MERGE_GATE.evaluate_auto_merge_guardrails(meta, mixed, pol)
+        self.assertFalse(gv["ok"])
+        self.assertFalse(gv["manual_merge_only"])
+        self.assertEqual(gv["release_file_hits"], ["CHANGELOG.md", "VERSION"])
+
+        # run_autopilot short-circuits with guardrail-blocked BEFORE both AI review and ci-failed auto-fix
+        sha = "c" * 40
+        overview = {
+            "number": 124,
+            "title": "fix(demo): feature touching VERSION",
+            "url": "https://github.com/Anc9/pr-autopilot-kit/pull/124",
+            "state": "OPEN",
+            "isDraft": False,
+            "headRefName": "fix/demo",
+            "headRefOid": sha,
+            "baseRefName": "main",
+            "isCrossRepository": False,
+            "author": {"login": "Anc9"},
+            "labels": [],
+            "changedFiles": 3,
+            "reviews": [],
+        }
+        for conclusion in ("SUCCESS", "FAILURE"):
+            ev = {
+                "workflow_run": {
+                    "id": 999,
+                    "event": "pull_request",
+                    "head_sha": sha,
+                    "conclusion": conclusion,
+                    "html_url": "https://github.com/Anc9/pr-autopilot-kit/actions/runs/999",
+                    "pull_requests": [{"number": 124, "base": {"ref": "main"}}],
+                }
+            }
+            with (
+                mock.patch.object(PR_REV, "fetch_pr_overview", return_value=(overview, "")),
+                mock.patch.object(PR_REV.merge_gate, "fetch_pr_files", return_value=(mixed, "")),
+                mock.patch.object(PR_REV, "escalate_needs_human"),
+                mock.patch.object(PR_REV, "remove_label_if_present"),
+                mock.patch.object(PR_REV, "_invoke_autofix_safe", side_effect=AssertionError("auto-fix must be skipped")),
+                mock.patch.object(PR_REV, "extract_git_archive_safe", side_effect=AssertionError("snapshot must be skipped")),
+                mock.patch.object(PR_REV, "run_agy_exec", side_effect=AssertionError("AI review must be skipped")),
+            ):
+                rc, res = PR_REV.run_autopilot(repo="Anc9/pr-autopilot-kit", policy=pol, event_data=ev)
+            self.assertEqual(rc, 0, res)
+            self.assertEqual(res["status"], "needs-human")
+            self.assertEqual(res["reason"], "guardrail-blocked")
+            self.assertEqual(res["release_file_hits"], ["CHANGELOG.md", "VERSION"])
+
+        # Offline CLI --check-feature-release-files on a real temporary Git repository
+        td = Path(tempfile.mkdtemp(prefix="kit-rel-guard-"))
+
+        def _rm_err(func, path, exc_info):
+            os.chmod(path, stat.S_IWRITE)
+            for _ in range(4):
+                try:
+                    func(path)
+                    return
+                except PermissionError:
+                    time.sleep(0.05)
+            raise (exc_info if isinstance(exc_info, BaseException) else exc_info[1])
+
+        def _git(*gargs: str) -> None:
+            subprocess.run(["git", "-C", str(td), *gargs], check=True, capture_output=True, text=True, encoding="utf-8")
+
+        try:
+            _git("init", "-b", "main")
+            _git("config", "user.email", "test@example.com")
+            _git("config", "user.name", "Test")
+            pol_file = td / "policy.json"
+            pol_file.write_text(json.dumps(pol, ensure_ascii=False), encoding="utf-8", newline="\n")
+            (td / "VERSION").write_text("1.0.0\n", encoding="utf-8", newline="\n")
+            (td / "CHANGELOG.md").write_text("# Changelog\n", encoding="utf-8", newline="\n")
+            (td / "app.py").write_text("x = 1\n", encoding="utf-8", newline="\n")
+            _git("add", ".")
+            _git("commit", "-m", "init")
+
+            # Clean feature branch passes
+            _git("checkout", "-b", "feat/clean")
+            (td / "app.py").write_text("x = 2\n", encoding="utf-8", newline="\n")
+            _git("commit", "-am", "feat: clean")
+            buf_ok = io.StringIO()
+            with contextlib.redirect_stdout(buf_ok):
+                rc_ok = MERGE_GATE.main(["--check-feature-release-files", "--policy", str(pol_file), "--base-ref", "main", "--repo-root", str(td), "--json"])
+            self.assertEqual(rc_ok, 0, buf_ok.getvalue())
+            self.assertTrue(json.loads(buf_ok.getvalue())["ok"])
+
+            # Feature branch modifying VERSION fails with release_file_hits
+            (td / "VERSION").write_text("0.9.0\n", encoding="utf-8", newline="\n")
+            _git("commit", "-am", "oops: downgrade version")
+            buf_bad = io.StringIO()
+            with contextlib.redirect_stdout(buf_bad):
+                rc_bad = MERGE_GATE.main(["--check-feature-release-files", "--policy", str(pol_file), "--base-ref", "main", "--repo-root", str(td), "--json"])
+            self.assertEqual(rc_bad, 1, buf_bad.getvalue())
+            self.assertEqual(json.loads(buf_bad.getvalue())["release_file_hits"], ["VERSION"])
+
+            # Standalone pure release branch passes
+            _git("checkout", "-b", "chore/rel", "main")
+            (td / "VERSION").write_text("1.1.0\n", encoding="utf-8", newline="\n")
+            _git("commit", "-am", "chore(release): 1.1.0")
+            buf_rel = io.StringIO()
+            with contextlib.redirect_stdout(buf_rel):
+                rc_rel = MERGE_GATE.main(["--check-feature-release-files", "--policy", str(pol_file), "--base-ref", "main", "--repo-root", str(td), "--json"])
+            self.assertEqual(rc_rel, 0, buf_rel.getvalue())
+
+            # Missing base-ref fails closed
+            buf_miss = io.StringIO()
+            with contextlib.redirect_stdout(buf_miss):
+                rc_miss = MERGE_GATE.main(["--check-feature-release-files", "--policy", str(pol_file), "--base-ref", "nonexistent-ref", "--repo-root", str(td), "--json"])
+            self.assertEqual(rc_miss, 1)
+        finally:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(td, onexc=_rm_err)
+            else:
+                shutil.rmtree(td, onerror=_rm_err)
+
 
 if __name__ == "__main__":
     unittest.main()

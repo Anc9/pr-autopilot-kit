@@ -37,6 +37,7 @@ _VERSION_SYNC_PIN_EXTENSIONS: frozenset[str] = frozenset(
 FAST_TRACK_ACTIONS: frozenset[str] = frozenset(
     {"release-fast-track", "version-sync-fast-track", "doc-fast-track"}
 )
+_MANAGED_RELEASE_FILES: frozenset[str] = frozenset({"version", "changelog.md"})
 BAD_MERGE_STATES: frozenset[str] = frozenset({"DIRTY", "CONFLICTING"})
 GH_PR_VIEW_FIELDS = "state,isDraft,headRefOid,mergeable,mergeStateStatus,reviews,statusCheckRollup"
 GH_PR_GUARDRAIL_FIELDS = "baseRefName,isCrossRepository,labels,changedFiles"
@@ -567,6 +568,7 @@ def evaluate_auto_merge_guardrails(
 
     prod_lines = 0
     files_count = 0
+    rel_hits: list[str] = []
     if not isinstance(pr_files, (list, tuple)) or len(pr_files) == 0:
         blockers.append("PR changed file list is missing or empty (fail-closed)")
     else:
@@ -622,6 +624,12 @@ def evaluate_auto_merge_guardrails(
         if max_prod_lines and prod_lines > max_prod_lines:
             manual_confirm_reasons.append(f"non-test/doc changed lines {prod_lines} exceeds auto-merge cap {max_prod_lines}")
 
+        rel_guard_ok, rel_hits, rel_blockers = evaluate_feature_pr_release_files(
+            pr_files, policy, reported_count=pr_meta.get("changedFiles")
+        )
+        if not rel_guard_ok:
+            blockers.extend(rel_blockers)
+
     all_blockers = [*blockers, *manual_confirm_reasons]
     return {
         "ok": len(all_blockers) == 0,
@@ -633,6 +641,7 @@ def evaluate_auto_merge_guardrails(
         "changed_files_count": files_count,
         "prod_changed_lines": prod_lines,
         "protected_hits": sorted(set(protected_hits)),
+        "release_file_hits": rel_hits,
         "label_hits": sorted(set(label_hits)),
         "blockers": all_blockers,
     }
@@ -735,6 +744,125 @@ def _format_path_preview(paths: Sequence[str], *, limit: int = 5) -> str:
     return f"{head} (+{len(uniq) - limit} more)" if len(uniq) > limit else head
 
 
+def _release_allowed_set(policy: dict[str, Any]) -> tuple[set[str] | None, str]:
+    rel_cfg = policy.get("release") if isinstance(policy, dict) else None
+    raw_allowed = rel_cfg.get("allowed_files") if isinstance(rel_cfg, dict) else None
+    if not isinstance(raw_allowed, list) or not raw_allowed:
+        return None, "release.allowed_files missing or empty"
+    allowed_set: set[str] = set()
+    for raw in raw_allowed:
+        norm, err = _normalize_repo_rel_path(raw)
+        if err:
+            return None, f"invalid release.allowed_files entry: {err}"
+        allowed_set.add(norm)
+    return allowed_set, ""
+
+
+def resolve_forbid_release_in_feature_pr(policy: dict[str, Any]) -> tuple[bool | None, str]:
+    """Return `(enabled, error)` for `release.forbid_in_feature_pr` (defaults to False when omitted; fail-closed on non-bool)."""
+    rel_cfg = policy.get("release") if isinstance(policy, dict) else None
+    if not isinstance(rel_cfg, dict) or "forbid_in_feature_pr" not in rel_cfg:
+        return False, ""
+    raw = rel_cfg.get("forbid_in_feature_pr")
+    if not isinstance(raw, bool):
+        return None, f"invalid release.forbid_in_feature_pr in policy: expected boolean, got {type(raw).__name__} (fail-closed)"
+    return raw, ""
+
+
+def evaluate_feature_pr_release_files(
+    pr_files: Sequence[dict[str, Any]] | None,
+    policy: dict[str, Any],
+    *,
+    reported_count: Any = None,
+    allow_empty: bool = False,
+) -> tuple[bool, list[str], list[str]]:
+    """Block non-release PRs from modifying auto-managed release files (`VERSION` / `CHANGELOG.md`) when enabled."""
+    enabled, cfg_err = resolve_forbid_release_in_feature_pr(policy)
+    if enabled is None:
+        return False, [], [cfg_err]
+    if not enabled:
+        return True, [], []
+
+    allowed_set, allowed_err = _release_allowed_set(policy)
+    if allowed_set is None:
+        return False, [], [f"{allowed_err} (fail-closed while release.forbid_in_feature_pr=true)"]
+
+    if allow_empty and isinstance(pr_files, (list, tuple)) and len(pr_files) == 0:
+        if reported_count is not None and (not _is_non_negative_int(reported_count) or reported_count > 0):
+            return False, [], ["truncated or invalid PR changedFiles count"]
+        return True, [], []
+
+    endpoints, ep_err = _collect_pr_file_endpoints(pr_files, reported_count=reported_count)
+    if endpoints is None:
+        return False, [], [ep_err]
+
+    allowed_lower = {p.lower() for p in allowed_set}
+    managed_lower = allowed_lower & _MANAGED_RELEASE_FILES
+    if not managed_lower:
+        managed_lower = set(_MANAGED_RELEASE_FILES)
+
+    hits = sorted({ep for ep in endpoints if ep.lower() in managed_lower})
+    if not hits:
+        return True, [], []
+    if all(ep.lower() in allowed_lower for ep in endpoints):
+        return True, [], []
+
+    default_branch = str(policy.get("default_branch") or "main").strip() or "main"
+    joined = ", ".join(hits)
+    restore = " ".join(hits)
+    return (
+        False,
+        hits,
+        [
+            f"non-release PR modifies auto-managed release file(s): {joined} "
+            f"(managed automatically after merge; restore with `git checkout origin/{default_branch} -- {restore}`)"
+        ],
+    )
+
+
+def _collect_git_diff_files(base_ref: str, *, repo_root: Path | None = None) -> tuple[list[dict[str, Any]] | None, str]:
+    ref = str(base_ref or "").strip()
+    if not ref:
+        return None, "missing --base-ref for --check-feature-release-files"
+    cmd = ["git", "-c", "core.quotepath=false"]
+    if repo_root is not None:
+        cmd.extend(["-C", str(repo_root)])
+    cmd.extend(["diff", "--name-status", "-z", f"{ref}...HEAD"])
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=DEFAULT_GH_TIMEOUT_SEC, check=False, **_WIN_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return None, f"git diff timed out after {DEFAULT_GH_TIMEOUT_SEC}s"
+    except (FileNotFoundError, OSError) as exc:
+        return None, f"failed to invoke git diff: {exc}"
+    if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+        return None, f"git diff {ref}...HEAD failed (rc={proc.returncode}): {err_msg}"
+    raw_tokens = proc.stdout.split(b"\x00")
+    if raw_tokens and raw_tokens[-1] == b"":
+        raw_tokens.pop()
+    files: list[dict[str, Any]] = []
+    idx = 0
+    while idx < len(raw_tokens):
+        code = raw_tokens[idx].decode("utf-8", errors="replace").strip()
+        idx += 1
+        if not code:
+            continue
+        if code[0] in ("R", "C"):
+            if idx + 1 >= len(raw_tokens):
+                return None, f"malformed git diff rename record for status {code!r}"
+            prev = raw_tokens[idx].decode("utf-8", errors="replace")
+            cur = raw_tokens[idx + 1].decode("utf-8", errors="replace")
+            idx += 2
+            files.append({"status": "renamed" if code[0] == "R" else "copied", "previous_filename": prev, "filename": cur})
+        else:
+            if idx >= len(raw_tokens):
+                return None, f"malformed git diff record for status {code!r}"
+            cur = raw_tokens[idx].decode("utf-8", errors="replace")
+            idx += 1
+            files.append({"status": code.lower(), "filename": cur})
+    return files, ""
+
+
 def is_pure_release_pr(
     pr_files: Sequence[dict[str, Any]] | None,
     policy: dict[str, Any],
@@ -746,17 +874,9 @@ def is_pure_release_pr(
     if not isinstance(am_cfg, dict) or am_cfg.get("fast_track_release_pr") is not True:
         return False, "fast_track_release_pr disabled"
 
-    rel_cfg = policy.get("release") if isinstance(policy, dict) else None
-    raw_allowed = rel_cfg.get("allowed_files") if isinstance(rel_cfg, dict) else None
-    if not isinstance(raw_allowed, list) or not raw_allowed:
-        return False, "release.allowed_files missing or empty"
-
-    allowed_set: set[str] = set()
-    for raw in raw_allowed:
-        norm, err = _normalize_repo_rel_path(raw)
-        if err:
-            return False, f"invalid release.allowed_files entry: {err}"
-        allowed_set.add(norm)
+    allowed_set, allowed_err = _release_allowed_set(policy)
+    if allowed_set is None:
+        return False, allowed_err
 
     endpoints, ep_err = _collect_pr_file_endpoints(pr_files, reported_count=reported_count)
     if endpoints is None:
@@ -892,9 +1012,25 @@ def evaluate_fast_track(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="确定性 PR 合入门禁检查器")
     parser.add_argument("--repo", default=DEFAULT_REPO, help="GitHub 仓库 owner/name（默认取 GITHUB_REPOSITORY 或 policy.repository）")
-    parser.add_argument("--pr", type=int, required=True, help="PR 编号")
+    parser.add_argument("--pr", type=int, default=None, help="PR 编号（除 --check-feature-release-files 离线检查外必填）")
     parser.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON 格式结果")
     parser.add_argument("--merge", action="store_true", help="全部门禁通过后执行 Squash 合入并删分支")
+    parser.add_argument(
+        "--check-feature-release-files",
+        action="store_true",
+        help="离线模式：仅基于本地 `git diff --name-status -z <base-ref>...HEAD` 校验非纯发版 PR 未夹带 VERSION/CHANGELOG.md",
+    )
+    parser.add_argument(
+        "--base-ref",
+        default="",
+        help="与 --check-feature-release-files 配合使用的对比基线 ref（默认 origin/<policy.default_branch>）",
+    )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=None,
+        help="与 --check-feature-release-files 配合使用的目标仓库根目录（默认当前目录）",
+    )
     parser.add_argument(
         "--policy",
         type=Path,
@@ -930,6 +1066,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             policy = load_policy(args.policy)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             return _emit_early_block(args.repo, f"failed to load policy {args.policy}: {exc}")
+
+    if args.check_feature_release_files:
+        if policy is None:
+            return _emit_early_block(args.repo, "--check-feature-release-files requires --policy")
+        default_branch = str(policy.get("default_branch") or "main").strip() or "main"
+        base_ref = str(args.base_ref or f"origin/{default_branch}").strip()
+        diff_files, diff_err = _collect_git_diff_files(base_ref, repo_root=args.repo_root)
+        if diff_files is None:
+            ok, hits, rel_blockers = False, [], [diff_err]
+        else:
+            ok, hits, rel_blockers = evaluate_feature_pr_release_files(diff_files, policy, allow_empty=True)
+        res = {"ok": ok, "base_ref": base_ref, "release_file_hits": hits, "blockers": rel_blockers}
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+        elif ok:
+            print(f"[merge_gate] OK feature PR release-file check (base={base_ref}, files={len(diff_files or ())})", flush=True)
+        else:
+            for b in rel_blockers:
+                print(f"[merge_gate] BLOCKED: {b}", file=sys.stderr, flush=True)
+        return 0 if ok else 1
+
+    if args.pr is None:
+        return _emit_early_block(args.repo, "missing required argument: --pr")
 
     repo = (args.repo or (str(policy.get("repository") or "") if policy is not None else "")).strip()
     if not repo:

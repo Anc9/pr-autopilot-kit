@@ -56,6 +56,17 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Guard against release files in feature PRs
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -f scripts/merge_gate.py ] && [ -f .autopilot/policy.json ]; then
+            python3 -X utf8 -B scripts/merge_gate.py --check-feature-release-files --policy .autopilot/policy.json --base-ref "origin/${BASE_REF:-main}"
+          fi
+
       # 将下方命令替换为目标仓库实际的单测 / Lint / 构建检查命令
       - name: Run repository checks
         env:

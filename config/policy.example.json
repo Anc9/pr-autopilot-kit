@@ -115,6 +115,7 @@
     ],
     "verify_scripts": [],
     "create_tags": true,
+    "forbid_in_feature_pr": false,
     "direct_push_exempt": true,
     "forbid_force_push": true,
     "local_sync_policy": "ff-only-safe",
