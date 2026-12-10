@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-10
+
+### Fixed
+- 修复 `scripts/merge_gate.py` 中 `_evaluate_checks()` 将条件作业（如首次 `opened` PR 上因作业级 `if:` 跳过的 `sync-label` / `Mark Autopilot Running Label`）上报的 `COMPLETED / SKIPPED` 误判为阻塞项导致门禁失败（`guardrail-blocked`）的问题：仅对**非必过且具名**的 `CheckRun` 放行 `COMPLETED / SKIPPED`（不计入 `passed_required`）；`PR Gate (pr-gate)`、显式 `required_checks`（含首尾空白规范化匹配）及无名条目仍严格要求 `COMPLETED / SUCCESS`，`StatusContext` 仍严格要求 `SUCCESS`，`FAILURE` / `CANCELLED` / `NEUTRAL` / `TIMED_OUT` 与全 `SKIPPED` 汇总均保持 fail-closed 拦截。在 `tests/test_autopilot_kit.py` 新增 `test_evaluate_checks_allows_only_non_required_skipped_check_runs` 覆盖上述正负向场景。
+
 ## [1.8.0] - 2026-12-10
 
 ### Features

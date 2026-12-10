@@ -2260,5 +2260,87 @@ class AutopilotKitTests(unittest.TestCase):
                 shutil.rmtree(td, onerror=_rm_err)
 
 
+    def test_evaluate_checks_allows_only_non_required_skipped_check_runs(self) -> None:
+        sha = "b" * 40
+        reviewers = MERGE_GATE.reviewer_logins_for("pr-reviewer[bot]")
+        gate_ok = {
+            "__typename": "CheckRun",
+            "workflowName": "PR Check",
+            "name": "PR Gate (pr-gate)",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+        }
+        skipped_optional = {
+            "__typename": "CheckRun",
+            "workflowName": "PR Check",
+            "name": "Mark Autopilot Running Label (linux-self-hosted)",
+            "status": "COMPLETED",
+            "conclusion": "SKIPPED",
+        }
+
+        def _make_pr(rollup: list[dict[str, str]]) -> dict[str, object]:
+            return {
+                "state": "OPEN",
+                "isDraft": False,
+                "headRefOid": sha,
+                "mergeable": "MERGEABLE",
+                "mergeStateStatus": "CLEAN",
+                "reviews": [
+                    {
+                        "author": {"login": "pr-reviewer[bot]"},
+                        "state": "APPROVED",
+                        "commit": {"oid": sha},
+                        "submittedAt": "2026-12-10T06:50:00Z",
+                    }
+                ],
+                "statusCheckRollup": rollup,
+            }
+
+        # Conditional non-required CheckRun skipped by job-level if: passes when PR Gate succeeds
+        res_ok = MERGE_GATE.evaluate_merge_gate(_make_pr([gate_ok, skipped_optional]), required_reviewers=reviewers)
+        self.assertTrue(res_ok["ok"], res_ok)
+        self.assertEqual((res_ok["checks_passed"], res_ok["checks_total"]), (2, 2))
+
+        # Default required check PR Gate (pr-gate) must never pass via SKIPPED
+        gate_skipped = {**gate_ok, "conclusion": "SKIPPED"}
+        res_gate_skip = MERGE_GATE.evaluate_merge_gate(_make_pr([gate_skipped]), required_reviewers=reviewers)
+        self.assertFalse(res_gate_skip["ok"])
+        self.assertTrue(any("expected COMPLETED/SUCCESS)" in b for b in res_gate_skip["blockers"]), res_gate_skip)
+        self.assertTrue(any("missing required CheckRun 'PR Gate (pr-gate)'" in b for b in res_gate_skip["blockers"]), res_gate_skip)
+
+        # Extra caller-supplied required check must also reject SKIPPED (even with trailing whitespace)
+        res_extra_req = MERGE_GATE.evaluate_merge_gate(
+            _make_pr([gate_ok, {**skipped_optional, "name": "Extra Required "}]),
+            required_reviewers=reviewers,
+            required_checks=("Extra Required",),
+        )
+        self.assertFalse(res_extra_req["ok"])
+        self.assertTrue(any("missing required CheckRun 'Extra Required'" in b for b in res_extra_req["blockers"]), res_extra_req)
+
+        # All-SKIPPED rollup without PR Gate SUCCESS fails closed
+        res_only_skip = MERGE_GATE.evaluate_merge_gate(_make_pr([skipped_optional]), required_reviewers=reviewers)
+        self.assertFalse(res_only_skip["ok"])
+        self.assertTrue(any("missing required CheckRun 'PR Gate (pr-gate)'" in b for b in res_only_skip["blockers"]), res_only_skip)
+
+        # Non-required CheckRun with non-SUCCESS/non-SKIPPED conclusion remains blocked
+        for bad_conc in ("FAILURE", "CANCELLED", "NEUTRAL", "TIMED_OUT"):
+            bad_item = {**skipped_optional, "conclusion": bad_conc}
+            res_bad = MERGE_GATE.evaluate_merge_gate(_make_pr([gate_ok, bad_item]), required_reviewers=reviewers)
+            self.assertFalse(res_bad["ok"], f"expected {bad_conc} to fail")
+            self.assertTrue(any(f"conclusion={bad_conc}" in b for b in res_bad["blockers"]), res_bad)
+
+        # StatusContext without SUCCESS and unnamed SKIPPED CheckRun remain blocked
+        res_ctx = MERGE_GATE.evaluate_merge_gate(
+            _make_pr([gate_ok, {"__typename": "StatusContext", "context": "ext/check", "state": "SKIPPED"}]),
+            required_reviewers=reviewers,
+        )
+        self.assertFalse(res_ctx["ok"])
+        res_unnamed = MERGE_GATE.evaluate_merge_gate(
+            _make_pr([gate_ok, {"__typename": "CheckRun", "name": "", "status": "COMPLETED", "conclusion": "SKIPPED"}]),
+            required_reviewers=reviewers,
+        )
+        self.assertFalse(res_unnamed["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

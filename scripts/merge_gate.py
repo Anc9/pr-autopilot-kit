@@ -5,7 +5,7 @@
 1. state == OPEN 且非 Draft，且 headRefOid 非空；
 2. mergeable == MERGEABLE 且 mergeStateStatus 非 DIRTY/CONFLICTING；
 3. 受信任审阅 Bot（如 `policy.review.bot_login`）在精确 headRefOid 上最新有效审阅为 APPROVED（非 CHANGES_REQUESTED）；
-4. statusCheckRollup 非空、全部检查均已完成并通过（COMPLETED + SUCCESS），且必过聚合作业 PR Gate (pr-gate)（工作流 PR Check）存在并通过。
+4. statusCheckRollup 非空、必过聚合作业 PR Gate (pr-gate)（工作流 PR Check）及显式 required_checks 均以 COMPLETED + SUCCESS 通过，其余检查均已完成并通过（CheckRun 为 COMPLETED + SUCCESS，或非必过条件作业为 COMPLETED + SKIPPED；StatusContext 仍须为 SUCCESS）。
 """
 from __future__ import annotations
 
@@ -114,14 +114,19 @@ def _evaluate_checks(
         else:
             st = _norm_upper(item.get("status"))
             conc = _norm_upper(item.get("conclusion"))
+            raw_name = str(item.get("name") or "").strip()
+            is_required = name.strip() in req_set
             if st == "COMPLETED" and conc == "SUCCESS":
                 passed += 1
                 if name in req_set and _is_verified_check_run(item, required_workflow):
                     passed_required.add(name)
+            elif st == "COMPLETED" and conc == "SKIPPED" and raw_name and not is_required:
+                passed += 1
             else:
+                expected = "COMPLETED/SUCCESS" if is_required or not raw_name else "COMPLETED/SUCCESS|SKIPPED"
                 blockers.append(
                     f"check '{name}' status={st or 'UNKNOWN'} conclusion={conc or 'NONE'} "
-                    "(expected COMPLETED/SUCCESS)"
+                    f"(expected {expected})"
                 )
 
     for req_name in req_list:
