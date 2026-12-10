@@ -23,6 +23,7 @@ import subprocess
 _WIN_NO_WINDOW: dict[str, object] = {"startupinfo": subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=subprocess.SW_HIDE)} if hasattr(subprocess, "STARTF_USESHOWWINDOW") else {}
 _WIN_CREATE_NO_WINDOW: dict[str, object] = {**_WIN_NO_WINDOW, "creationflags": subprocess.CREATE_NO_WINDOW} if hasattr(subprocess, "CREATE_NO_WINDOW") else _WIN_NO_WINDOW
 _AGY_BIN_NAMES: frozenset[str] = frozenset({"agy", "agy.exe", "agy.cmd", "agy.bat"})
+_WIN_HIDDEN_DESKTOP = "pr-autopilot-hidden"
 import sys
 import tarfile
 import tempfile
@@ -406,17 +407,240 @@ def _invoke_autofix_safe(**kwargs: Any) -> tuple[str, dict[str, Any]]:
         return "escalate", {"reason": "autofix-error", "blockers": [f"auto-fix OS error: {exc}"]}
 
 
+def _is_agy_cmd(cmd: Sequence[str]) -> bool:
+    if not cmd:
+        return False
+    return str(cmd[0]).replace("\\", "/").rsplit("/", 1)[-1].lower() in _AGY_BIN_NAMES
+
+
 def _win_spawn_kwargs(cmd: Sequence[str]) -> dict[str, object]:
     """Use `CREATE_NO_WINDOW` only for `agy` CLI invocations so fast git/gh/python calls keep `SW_HIDE`."""
-    if cmd and _WIN_CREATE_NO_WINDOW:
-        exe_name = str(cmd[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
-        if exe_name in _AGY_BIN_NAMES:
-            return _WIN_CREATE_NO_WINDOW
+    if _WIN_CREATE_NO_WINDOW and _is_agy_cmd(cmd):
+        return _WIN_CREATE_NO_WINDOW
     return _WIN_NO_WINDOW
+
+
+def _decode_win_pipe(chunks: Sequence[bytes]) -> str:
+    return b"".join(chunks).decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _run_win_hidden_desktop(
+    argv: Sequence[str],
+    *,
+    cwd: Path | None = None,
+    input_text: str | None = None,
+    timeout: float | None = 60,
+    desktop_name: str = _WIN_HIDDEN_DESKTOP,
+) -> subprocess.CompletedProcess[str] | None:
+    """Run a Windows child inside a reused non-switched WinSta desktop so grandchild popups stay invisible.
+
+    Returns `None` only when `CreateDesktopW` cannot open the hidden desktop (caller falls back to `subprocess.run`).
+    """
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes as wt
+    import threading
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    desktop_access = 0x000F00CF  # STANDARD_RIGHTS_REQUIRED | READ/WRITE/CREATEWINDOW/CREATEMENU/HOOKCONTROL/ENUMERATE
+    handle_flag_inherit = 0x00000001
+    startf_useshowwindow = 0x00000001
+    startf_usestdhandles = 0x00000100
+    create_no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+    wait_object_0 = 0x00000000
+    wait_timeout = 0x00000102
+
+    class _SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("nLength", wt.DWORD), ("lpSecurityDescriptor", wt.LPVOID), ("bInheritHandle", wt.BOOL)]
+
+    class _STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR), ("lpTitle", wt.LPWSTR),
+            ("dwX", wt.DWORD), ("dwY", wt.DWORD), ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD),
+            ("dwXCountChars", wt.DWORD), ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD),
+            ("dwFlags", wt.DWORD), ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD),
+            ("lpReserved2", wt.LPBYTE), ("hStdInput", wt.HANDLE), ("hStdOutput", wt.HANDLE), ("hStdError", wt.HANDLE),
+        ]
+
+    class _PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [("hProcess", wt.HANDLE), ("hThread", wt.HANDLE), ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD)]
+
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    u32.GetProcessWindowStation.restype = wt.HANDLE
+    u32.GetUserObjectInformationW.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD, ctypes.POINTER(wt.DWORD)]
+    u32.GetUserObjectInformationW.restype = wt.BOOL
+    u32.CreateDesktopW.argtypes = [wt.LPWSTR, wt.LPWSTR, wt.LPVOID, wt.DWORD, wt.DWORD, wt.LPVOID]
+    u32.CreateDesktopW.restype = wt.HANDLE
+    u32.CloseDesktop.argtypes = [wt.HANDLE]
+    u32.CloseDesktop.restype = wt.BOOL
+    k32.CreatePipe.argtypes = [ctypes.POINTER(wt.HANDLE), ctypes.POINTER(wt.HANDLE), ctypes.POINTER(_SECURITY_ATTRIBUTES), wt.DWORD]
+    k32.CreatePipe.restype = wt.BOOL
+    k32.SetHandleInformation.argtypes = [wt.HANDLE, wt.DWORD, wt.DWORD]
+    k32.SetHandleInformation.restype = wt.BOOL
+    k32.CreateProcessW.argtypes = [
+        wt.LPWSTR, wt.LPWSTR, wt.LPVOID, wt.LPVOID, wt.BOOL, wt.DWORD, wt.LPVOID, wt.LPWSTR,
+        ctypes.POINTER(_STARTUPINFOW), ctypes.POINTER(_PROCESS_INFORMATION),
+    ]
+    k32.CreateProcessW.restype = wt.BOOL
+    k32.ReadFile.argtypes = [wt.HANDLE, wt.LPVOID, wt.DWORD, ctypes.POINTER(wt.DWORD), wt.LPVOID]
+    k32.ReadFile.restype = wt.BOOL
+    k32.WriteFile.argtypes = [wt.HANDLE, wt.LPCVOID, wt.DWORD, ctypes.POINTER(wt.DWORD), wt.LPVOID]
+    k32.WriteFile.restype = wt.BOOL
+    k32.CancelIoEx.argtypes = [wt.HANDLE, wt.LPVOID]
+    k32.CancelIoEx.restype = wt.BOOL
+    k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    k32.WaitForSingleObject.restype = wt.DWORD
+    k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+    k32.TerminateProcess.restype = wt.BOOL
+    k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+    k32.GetExitCodeProcess.restype = wt.BOOL
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.CloseHandle.restype = wt.BOOL
+
+    hdesk = u32.CreateDesktopW(desktop_name, None, None, 0, desktop_access, None)
+    if not hdesk or hdesk == invalid_handle:
+        return None
+
+    ws_buf = ctypes.create_unicode_buffer(256)
+    ws_need = wt.DWORD(0)
+    hwsta = u32.GetProcessWindowStation()
+    winsta = ws_buf.value if (hwsta and u32.GetUserObjectInformationW(hwsta, 2, ws_buf, ctypes.sizeof(ws_buf), ctypes.byref(ws_need)) and ws_buf.value) else ""
+    desktop_ref = wt.LPWSTR(f"{winsta}\\{desktop_name}" if winsta else desktop_name)
+
+    hlock = threading.Lock()
+    slots: dict[str, int | None] = {"in_r": None, "in_w": None, "out_r": None, "out_w": None, "err_r": None, "err_w": None, "proc": None, "thr": None}
+
+    def _close_slot(key: str) -> None:
+        with hlock:
+            val = slots[key]
+            slots[key] = None
+        if val is not None and val != 0 and val != invalid_handle:
+            k32.CloseHandle(val)
+
+    def _cancel_slot(key: str) -> None:
+        with hlock:
+            val = slots[key]
+            if val is not None and val != 0 and val != invalid_handle:
+                k32.CancelIoEx(val, None)
+
+    def _make_pipe(r_key: str, w_key: str, *, inherit_read: bool) -> None:
+        sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
+        hr, hw = wt.HANDLE(), wt.HANDLE()
+        if not k32.CreatePipe(ctypes.byref(hr), ctypes.byref(hw), ctypes.byref(sa), 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+        slots[r_key], slots[w_key] = int(hr.value or 0), int(hw.value or 0)
+        parent_end = slots[w_key] if inherit_read else slots[r_key]
+        if not k32.SetHandleInformation(parent_end, handle_flag_inherit, 0):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def _drain_pipe(key: str, sink: list[bytes]) -> None:
+        buf = ctypes.create_string_buffer(65536)
+        nread = wt.DWORD(0)
+        handle = slots[key]
+        while handle:
+            if not k32.ReadFile(handle, buf, 65536, ctypes.byref(nread), None) or nread.value == 0:
+                break
+            sink.append(buf.raw[: nread.value])
+
+    def _feed_stdin(data: bytes) -> None:
+        try:
+            view = memoryview(data)
+            written = wt.DWORD(0)
+            offset = 0
+            while offset < len(view):
+                with hlock:
+                    handle = slots["in_w"]
+                if not handle:
+                    break
+                chunk = bytes(view[offset : offset + 65536])
+                if not k32.WriteFile(handle, chunk, len(chunk), ctypes.byref(written), None) or written.value == 0:
+                    break
+                offset += int(written.value)
+        finally:
+            _close_slot("in_w")
+
+    threads: list[threading.Thread] = []
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    try:
+        _make_pipe("in_r", "in_w", inherit_read=True)
+        _make_pipe("out_r", "out_w", inherit_read=False)
+        _make_pipe("err_r", "err_w", inherit_read=False)
+        si = _STARTUPINFOW()
+        si.cb = ctypes.sizeof(_STARTUPINFOW)
+        si.lpDesktop = desktop_ref
+        si.dwFlags = startf_useshowwindow | startf_usestdhandles
+        si.wShowWindow = 0  # SW_HIDE
+        si.hStdInput = slots["in_r"]
+        si.hStdOutput = slots["out_w"]
+        si.hStdError = slots["err_w"]
+        pi = _PROCESS_INFORMATION()
+        cmd_buf = ctypes.create_unicode_buffer(subprocess.list2cmdline([str(a) for a in argv]))
+        cwd_str = str(cwd) if cwd is not None else None
+        if not k32.CreateProcessW(None, cmd_buf, None, None, True, create_no_window, None, cwd_str, ctypes.byref(si), ctypes.byref(pi)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        slots["proc"], slots["thr"] = int(pi.hProcess or 0), int(pi.hThread or 0)
+        _close_slot("thr")
+        for child_key in ("in_r", "out_w", "err_w"):
+            _close_slot(child_key)
+
+        for pipe_key, sink in (("out_r", out_chunks), ("err_r", err_chunks)):
+            t = threading.Thread(target=_drain_pipe, args=(pipe_key, sink), daemon=True)
+            t.start()
+            threads.append(t)
+        if input_text:
+            tw = threading.Thread(target=_feed_stdin, args=(input_text.encode("utf-8"),), daemon=True)
+            tw.start()
+            threads.append(tw)
+        else:
+            _close_slot("in_w")
+
+        wait_ms = 0xFFFFFFFF if timeout is None else (0 if timeout <= 0 else min(int(float(timeout) * 1000), 0xFFFFFFFE))
+        wait_rc = k32.WaitForSingleObject(slots["proc"], wait_ms)
+        if wait_rc == wait_timeout:
+            k32.TerminateProcess(slots["proc"], 1)
+            k32.WaitForSingleObject(slots["proc"], 5000)
+            for pk in ("in_w", "out_r", "err_r"):
+                _cancel_slot(pk)
+            for t in threads:
+                t.join(timeout=2.0)
+            raise subprocess.TimeoutExpired(list(argv), timeout, output=_decode_win_pipe(out_chunks), stderr=_decode_win_pipe(err_chunks))
+        if wait_rc != wait_object_0:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        exit_code = wt.DWORD(0)
+        k32.GetExitCodeProcess(slots["proc"], ctypes.byref(exit_code))
+        io_deadline = time.monotonic() + (10.0 if timeout is None else max(1.0, min(10.0, float(timeout))))
+        for t in threads:
+            t.join(timeout=max(0.0, io_deadline - time.monotonic()))
+        if any(t.is_alive() for t in threads):
+            for pk in ("in_w", "out_r", "err_r"):
+                _cancel_slot(pk)
+            for t in threads:
+                t.join(timeout=1.0)
+        return subprocess.CompletedProcess(list(argv), int(exit_code.value), _decode_win_pipe(out_chunks), _decode_win_pipe(err_chunks))
+    finally:
+        for pk in ("in_r", "out_w", "err_w", "proc", "thr"):
+            _close_slot(pk)
+        for pk in ("in_w", "out_r", "err_r"):
+            _cancel_slot(pk)
+        for t in threads:
+            if t.is_alive():
+                t.join(timeout=1.0)
+        for pk in ("in_w", "out_r", "err_r"):
+            if not any(t.is_alive() for t in threads):
+                _close_slot(pk)
+        u32.CloseDesktop(hdesk)
 
 
 def _default_run(cmd: Sequence[str], *, cwd: Path | None = None, input_text: str | None = None, timeout: int = 60) -> subprocess.CompletedProcess[str]:
     argv = list(cmd)
+    if os.name == "nt" and _is_agy_cmd(argv):
+        hidden_res = _run_win_hidden_desktop(argv, cwd=cwd, input_text=input_text, timeout=timeout)
+        if hidden_res is not None:
+            return hidden_res
     return subprocess.run(argv, cwd=str(cwd) if cwd is not None else None, input=input_text, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, **_win_spawn_kwargs(argv))
 
 

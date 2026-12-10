@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-10
+
+### Fixed
+- 修复 Windows 下 `agy.exe` 虽已启用 `CREATE_NO_WINDOW + SW_HIDE`，但其内部每 15 分钟派生的后台自更新子进程（`auto_updater.go:372`）仍向当前桌面弹出可见 `ConsoleWindowClass` 空黑框的问题：`scripts/pr_auto_review.py` 新增 `_is_agy_cmd()` 与 Windows 专用纯标准库 `ctypes` 封装 `_run_win_hidden_desktop()`，在 `_default_run()` 中仅对 `agy` CLI 调用（同时覆盖只读审阅与 `scripts/_pr_autofix.py` 自动修复）经 `CreateDesktopW("pr-autopilot-hidden", ..., 0x000F00CF, None)` 与 `STARTUPINFOW.lpDesktop` 复用单个不切屏的隐藏桌面（叠加 `CREATE_NO_WINDOW` + `SW_HIDE`、`CreatePipe` 仅继承子端句柄、锁保护句柄生命周期与 `CancelIoEx` 超时/退出后最多 `10s` 管道排空，不强杀后台自更新，`finally` 释放桌面句柄）；若 `CreateDesktopW` 打开失败则自动回退至原有 `CREATE_NO_WINDOW + SW_HIDE`。在 `tests/test_autopilot_kit.py` 扩展 `test_default_run_uses_create_no_window_only_for_agy`，实证覆盖路由、回退、UTF-8 管道/退出码、`CREATE_NEW_CONSOLE` 孙进程隐藏桌面继承（调用方桌面新增可见控制台为 `0`）与超时中断。
+
 ## [1.7.0] - 2026-12-09
 
 ### Features

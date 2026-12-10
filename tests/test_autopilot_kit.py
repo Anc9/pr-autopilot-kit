@@ -1158,17 +1158,99 @@ class AutopilotKitTests(unittest.TestCase):
             self.assertNotIn("creationflags", PR_REV._WIN_NO_WINDOW)
 
         seen_kwargs: list[dict] = []
+        seen_hidden: list[list[str]] = []
 
         def _fake_subproc_run(argv, **kw):
             seen_kwargs.append(kw)
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        with mock.patch.object(PR_REV.subprocess, "run", side_effect=_fake_subproc_run):
-            PR_REV._default_run([r"C:\Tools\bin\agy.exe", "--help"])
+        def _fake_hidden_ok(argv, **_kw):
+            seen_hidden.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, "hidden", "")
+
+        with (
+            mock.patch.object(PR_REV, "_run_win_hidden_desktop", side_effect=_fake_hidden_ok),
+            mock.patch.object(PR_REV.subprocess, "run", side_effect=_fake_subproc_run),
+        ):
+            r_agy = PR_REV._default_run([r"C:\Tools\bin\agy.exe", "--help"])
             PR_REV._default_run(["git", "rev-parse", "HEAD"])
-        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+        if os.name == "nt":
+            self.assertEqual(seen_hidden, [[r"C:\Tools\bin\agy.exe", "--help"]])
+            self.assertEqual(r_agy.stdout, "hidden")
+            self.assertEqual(len(seen_kwargs), 1)
+            self.assertNotIn("creationflags", seen_kwargs[0])
+            # Fallback to CREATE_NO_WINDOW when hidden desktop cannot be created
+            seen_kwargs.clear()
+            with (
+                mock.patch.object(PR_REV, "_run_win_hidden_desktop", return_value=None),
+                mock.patch.object(PR_REV.subprocess, "run", side_effect=_fake_subproc_run),
+            ):
+                PR_REV._default_run([r"C:\Tools\bin\agy.exe", "--help"])
+            self.assertEqual(seen_kwargs[0].get("creationflags"), subprocess.CREATE_NO_WINDOW)
+        elif hasattr(subprocess, "CREATE_NO_WINDOW"):
             self.assertEqual(seen_kwargs[0].get("creationflags"), subprocess.CREATE_NO_WINDOW)
             self.assertNotIn("creationflags", seen_kwargs[1])
+
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes as wt
+
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            wnd_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+            def _visible_consoles() -> set[int]:
+                found: set[int] = set()
+
+                def _cb(hwnd, _lp):
+                    if u32.IsWindowVisible(hwnd):
+                        cls = ctypes.create_unicode_buffer(64)
+                        u32.GetClassNameW(hwnd, cls, 64)
+                        if cls.value == "ConsoleWindowClass":
+                            found.add(int(hwnd))
+                    return True
+
+                u32.EnumWindows(wnd_proc(_cb), 0)
+                return found
+
+            probe_script = (
+                "import ctypes, ctypes.wintypes as wt, json, os, subprocess, sys\n"
+                "def _desk():\n"
+                "    u, k = ctypes.WinDLL('user32'), ctypes.WinDLL('kernel32')\n"
+                "    u.GetThreadDesktop.restype = wt.HANDLE\n"
+                "    u.GetUserObjectInformationW.argtypes = [wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD, ctypes.POINTER(wt.DWORD)]\n"
+                "    b, n = ctypes.create_unicode_buffer(256), wt.DWORD(0)\n"
+                "    u.GetUserObjectInformationW(u.GetThreadDesktop(k.GetCurrentThreadId()), 2, b, ctypes.sizeof(b), ctypes.byref(n))\n"
+                "    return b.value\n"
+                "if '--grandchild' in sys.argv:\n"
+                "    import time; time.sleep(0.15); print(_desk()); sys.exit(0)\n"
+                "gc = subprocess.check_output([sys.executable, '-X', 'utf8', '-B', '-c', sys.argv[1], '--grandchild'], "
+                "creationflags=subprocess.CREATE_NEW_CONSOLE, text=True, encoding='utf-8').strip()\n"
+                "sys.stdout.write(json.dumps({'desk': _desk(), 'grandchild_desk': gc, 'stdin': sys.stdin.read(), 'cwd': os.getcwd()}, ensure_ascii=False))\n"
+                "sys.stderr.write('告警日志-测试\\n')\n"
+                "sys.exit(7)\n"
+            )
+            before_vis = _visible_consoles()
+            res = PR_REV._run_win_hidden_desktop(
+                [sys.executable, "-X", "utf8", "-B", "-c", probe_script, probe_script],
+                cwd=REPO_ROOT / "scripts",
+                input_text="中文输入-ok",
+                timeout=20,
+            )
+            self.assertIsNotNone(res)
+            self.assertEqual(res.returncode, 7, res.stderr)
+            payload = json.loads(res.stdout)
+            self.assertEqual(payload["desk"], PR_REV._WIN_HIDDEN_DESKTOP)
+            self.assertEqual(payload["grandchild_desk"], PR_REV._WIN_HIDDEN_DESKTOP)
+            self.assertEqual(payload["stdin"], "中文输入-ok")
+            self.assertEqual(Path(payload["cwd"]).resolve(), (REPO_ROOT / "scripts").resolve())
+            self.assertEqual(res.stderr, "告警日志-测试\n")
+            self.assertEqual(_visible_consoles() - before_vis, set())
+
+            with self.assertRaises(subprocess.TimeoutExpired):
+                PR_REV._run_win_hidden_desktop(
+                    [sys.executable, "-X", "utf8", "-B", "-c", "import time; time.sleep(10)"],
+                    timeout=0.3,
+                )
 
     def test_gh_bot_push_clears_inherited_http_extraheader(self) -> None:
         import argparse
