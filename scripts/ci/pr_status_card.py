@@ -50,7 +50,7 @@ MAX_STATE_BYTES = 16384
 MAX_HISTORY = 12
 MAX_BLOCKERS = 2
 DEFAULT_MAX_ROUNDS = 2
-DEFAULT_MODEL = "gemini-4-carbon-medium"
+DEFAULT_MODEL = "codex/gpt-6.3-astra"
 DEFAULT_ESCALATION_LABEL = "needs-human"
 DEFAULT_READY_LABEL = "ready-to-merge"
 DEFAULT_IN_PROGRESS_LABEL = "autopilot-running"
@@ -468,7 +468,10 @@ def apply_autopilot_end(state: dict[str, Any], result: dict[str, Any] | None, *,
         elif trig == "ci-failed" and state["stages"]["pr_check"]["state"] != "fail":
             _set(state, "pr_check", "fail", "未通过", "PR Check 失败，已转自动修复", sub="失败", ts=ts)
         hint = f" → {fix_head[:7]}" if fix_head else ""
-        _set(state, "autofix", "warn", f"已推送 {rmeta}", f"触发源 {trig} · agy 沙盒修复并通过本地校验{hint}，等待下一轮 CI", sub=f"已推 {rmeta}", meta=rmeta + (f" ({af_dur})" if af_dur else ""), rid=run_id, url=run_url, ts=ts)
+        af_eng = str(result.get("engine") or "agy").strip()
+        af_mod = str(result.get("model") or "").strip()
+        eng_lbl = f"{af_eng}/{af_mod}" if af_mod and af_mod != "default" else af_eng
+        _set(state, "autofix", "warn", f"已推送 {rmeta}", f"触发源 {trig} · {eng_lbl} 沙盒修复并通过本地校验{hint}，等待下一轮 CI", sub=f"已推 {rmeta}", meta=rmeta + (f" ({af_dur})" if af_dur else ""), rid=run_id, url=run_url, ts=ts)
         _set(state, "merge_gate", "wait", "等待重跑", f"等待修复提交 {fix_head[:7]} 重新触发 PR Check", sub="待重跑", ts=ts)
         _log(state, ts, "Auto-Fix", "warn", f"推送第 {rmeta} 轮 ({trig}{hint})", run_id, run_url)
     elif status == "ready-to-merge":

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Lightweight read-only PR watcher probe for per-session recurring PR watches.
 
-Returns a single compact JSON object describing whether the originating conversation
-should stay quiet (`noop`), emit a one-time `PR Check` failure alert while letting
-auto-fix continue (`notify_pr_check_failed`), or alert and cancel its recurring
-schedule (`notify_needs_human`, `notify_ready`, `done_merged`, `done_closed`).
+Passive by default so Runner `PR Autopilot` exclusively owns bounded auto-fix without
+conversation-side race conditions: returns a compact JSON object indicating whether to
+stay quiet (`noop`, including while `PR Check` fails and Runner auto-fix is still
+pending/running) or alert and cancel the recurring schedule (`notify_needs_human`,
+`notify_ready`, `done_merged`, `done_closed`). Pass `--notify-check-failures` to opt in
+to legacy one-time-per-SHA `notify_pr_check_failed` alerts.
 """
 from __future__ import annotations
 
@@ -221,6 +223,7 @@ def evaluate_pr(
     state: dict[str, Any],
     *,
     fetch_log_fn=None,
+    notify_check_failures: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     pr_number = int(pr_data["number"])
     head_sha = str(pr_data.get("headRefOid") or "").strip().lower()
@@ -330,8 +333,9 @@ def evaluate_pr(
             "run_url": latest_r.get("run_url") or str(card_mg.get("run_url") or ""),
         }, new_state
 
-    # 4. PR Check failure on current head SHA (notify once per SHA; keep watching for auto-fix outcome).
-    if failed_checks:
+    # 4. PR Check failure on current head SHA: passive by default (wait for Runner PR Autopilot
+    # bounded auto-fix); opt-in `--notify-check-failures` preserves one-time-per-SHA alert.
+    if failed_checks and notify_check_failures:
         seen_shas = [str(s).lower() for s in (state.get("notified_check_shas") or []) if str(s).strip()]
         if head_sha not in seen_shas:
             new_state["notified_check_shas"] = [*seen_shas[-9:], head_sha]
@@ -347,14 +351,20 @@ def evaluate_pr(
                 "log_tail": log_tail,
             }, new_state
 
-    return {
+    waiting_for_autofix = bool(failed_checks)
+    default_headline = "PR Check 未通过，等待 Runner PR Autopilot 自动修复" if waiting_for_autofix else ""
+    out_noop: dict[str, Any] = {
         **base,
         "action": "noop",
         "cancel_schedule": False,
-        "headline": str((card or {}).get("headline") or ""),
+        "headline": str((card or {}).get("headline") or default_headline),
         "pending_checks": pending_checks,
         "failed_checks_count": len(failed_checks),
-    }, new_state
+        "waiting_for_autofix": waiting_for_autofix,
+    }
+    if waiting_for_autofix:
+        out_noop["failed_check_names"] = [c["name"] for c in failed_checks]
+    return out_noop, new_state
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -363,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pr", required=True, type=int, help="Pull request number")
     ap.add_argument("--state-file", type=Path, default=None, help="Optional dedup state JSON path")
     ap.add_argument("--no-log", action="store_true", help="Skip fetching failed job log tail")
+    ap.add_argument("--notify-check-failures", action="store_true", help="Opt in to legacy one-time notify_pr_check_failed alerts before PR Autopilot finishes")
     ap.add_argument("--dry-run", action="store_true", help="Do not write dedup state file")
     ap.add_argument("--reset", action="store_true", help="Clear stored dedup state before checking")
     args = ap.parse_args(argv)
@@ -383,7 +394,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     pr_data = json.loads(proc.stdout)
     log_fn = None if args.no_log else _fetch_failed_log_tail
-    result, new_state = evaluate_pr(args.repo, pr_data, state, fetch_log_fn=log_fn)
+    result, new_state = evaluate_pr(
+        args.repo,
+        pr_data,
+        state,
+        fetch_log_fn=log_fn,
+        notify_check_failures=bool(args.notify_check_failures),
+    )
     if not args.dry_run and new_state != state:
         _save_state(state_path, new_state)
     print(json.dumps(result, ensure_ascii=False, indent=2))

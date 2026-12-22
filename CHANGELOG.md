@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-22
+
+### Features
+- 为 `scripts/_pr_autofix.py` 新增**多级引擎/模型降级链**与**同沙盒本地门禁自纠**：
+  - 新增 `resolve_autofix_candidates()` 与 `run_codex_fix()`（`codex exec -s workspace-write -c approval_policy=never --ephemeral`），当主模型遭遇 `429 / RESOURCE_EXHAUSTED` 配额耗尽、非零退出或软拒空回复时，依次自动降级至 `fallback_models`（默认 `gemini-4-carbon-medium`、`gemini-helium-medium`）并最终降级至 `fallback_engine`（默认 `codex` CLI）；对深思后主动说明原因并零改动的拒修不盲目切换。
+  - 新增 `normalize_fix_workspace_lf()`，在 `inspect_fix_workspace()` 前自动将非受保护修改文本文件归一化为 UTF-8 无 BOM + 纯 LF（受保护路径与符号链接仍保持 fail-closed 拦截）。
+  - 本地 `verify_command` 首次失败时，支持在同沙盒内将失败尾日志回灌当前引擎自纠 `max_verify_retries` 次（默认 `1`，上限 `2`）后再验证推送。
+- 将 `scripts/pr_watch_check.py` 改为**默认纯被动监听模式**：`PR Check` 失败且 Runner 自动修复未暂停时返回 `action: "noop"` + `waiting_for_autofix: true`（不拉取失败日志、不触发会话内抢修），仅在 `MERGED` / `CLOSED` / `ready-to-merge` / `needs-human` 终态提醒并取消定时巡检（保留 `--notify-check-failures` 兼容旧模式）。
+- 同步将 `.autopilot/policy.json`、`config/policy.example.json`、`scripts/pr_auto_review.py` 及 `scripts/ci/pr_status_card.py` 的默认审阅模型更新为 `codex/gpt-6.3-astra`（`medium`），并在状态卡中展示实际执行修复的引擎/模型。
+
+### Fixed
+- 修复无头 `agy` 自动修复（`scripts/_pr_autofix.py`）在 Turn 1 调用 `agy-fast` MCP 工具触发软拒而零改动退出的问题：将 `agy-settings.json` 拒绝规则补齐为 `["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]`，收紧 prompt 明确禁调 MCP/Web/Shell 工具，并在预算内对软拒/空回复自动重试 1 次。
+- 修复 Windows 自托管 Runner 上 `agy` 共享语言服务残留孤儿进程及 `.git/objects/pack/*.idx` 只读文件导致 `TemporaryDirectory.__exit__` 抛出 `WinError 32` / `WinError 5` 覆盖真实修复结果的问题：`_build_agy_cmd()` 默认附加 `--no-server`，所有临时工作区统一切换为 `mkdtemp` + `_safe_rmtree()`（只读 `chmod` + 有界重试 + `warn_only=True` 非致命告警）。
+- 修复 `scripts/pr_auto_review.py` 的两个稳定性问题：`run_codex_exec()` 增加预算内 1 次瞬时故障重试（只读快照篡改与二进制缺失不重试）；新增 `_resolve_current_run_url()`，暂停/就绪/修复评论优先链接当前 `PR Autopilot` 运行日志（`GITHUB_RUN_ID`）而非上游 `PR Check` 日志。
+
 ## [1.8.1] - 2026-12-10
 
 ### Fixed

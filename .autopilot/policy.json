@@ -5,8 +5,8 @@
   "review": {
     "bot_login": "pr-reviewer[bot]",
     "reviewer_role": "reviewer",
-    "engine": "agy",
-    "model": "gemini-4-carbon-medium",
+    "engine": "codex",
+    "model": "codex/gpt-6.3-astra",
     "effort": "medium",
     "max_auto_fix_rounds": 2,
     "auto_fix": {
@@ -14,6 +14,13 @@
       "engine": "agy",
       "model": "gemini-4-neon-medium",
       "effort": "medium",
+      "fallback_models": [
+        "gemini-4-carbon-medium",
+        "gemini-helium-medium"
+      ],
+      "fallback_engine": "codex",
+      "fallback_codex_model": "",
+      "fallback_codex_effort": "medium",
       "coder_role": "coder",
       "coder_login": "pr-coder[bot]",
       "triggers": [
@@ -30,6 +37,7 @@
         "tests/run_tests.py"
       ],
       "verify_timeout_sec": 180,
+      "max_verify_retries": 1,
       "max_log_bytes": 24000,
       "allow_protected_paths": false
     },

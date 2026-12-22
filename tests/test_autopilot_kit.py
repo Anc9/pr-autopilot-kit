@@ -962,26 +962,45 @@ class AutopilotKitTests(unittest.TestCase):
                 "response": "\x1b[31mSkipped\x1b[0m:\nrequires human choice. " + ("x" * 750) + " TAIL_BLOCKER",
             })
             seen_settings: list[dict] = []
+            seen_cmds: list[list[str]] = []
 
             def _capture_ok(cmd, **_kw):
-                idx = cmd.index("--settings")
-                seen_settings.append(json.loads(Path(cmd[idx + 1]).read_text(encoding="utf-8")))
+                c = list(cmd)
+                seen_cmds.append(c)
+                idx = c.index("--settings")
+                seen_settings.append(json.loads(Path(c[idx + 1]).read_text(encoding="utf-8")))
                 return subprocess.CompletedProcess(cmd, 0, ok_payload, "hook warn\n")
 
             ok, diag = PR_AUTOFIX.run_agy_fix("agy", "fix", work_dir=wd, model="m", effort="medium", runner=_capture_ok)
             self.assertTrue(ok)
-            self.assertEqual(seen_settings, [{"permissions": {"deny": ["command(*)"]}}])
+            self.assertEqual(seen_settings, [{"permissions": {"deny": ["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)", "download_url(*)"]}}])
+            self.assertIn("--no-server", seen_cmds[0])
             for needle in ("status=SUCCESS", "turns=3", "duration=42.3s", "cid=cid-123", "Skipped: requires human choice.", " ... ", "TAIL_BLOCKER", "stderr=hook warn"):
                 self.assertIn(needle, diag)
             self.assertNotIn("\x1b[", diag)
 
-            denied_payload = json.dumps({"status": "SUCCESS", "num_turns": 1, "denied_actions": [{"action": "command", "display_name": "Bash"}], "response": ""})
-            dn_ok, dn_diag = PR_AUTOFIX.run_agy_fix(
-                "agy", "fix", work_dir=wd, model="m", effort="medium",
-                runner=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, denied_payload, "auto-denied"),
-            )
+            denied_payload = json.dumps({"status": "SUCCESS", "num_turns": 1, "denied_actions": [{"action": "mcp", "display_name": "McpTool"}], "response": ""})
+            retry_calls = {"n": 0}
+
+            def _retry_denied_then_ok(cmd, **_kw):
+                retry_calls["n"] += 1
+                if retry_calls["n"] == 1:
+                    return subprocess.CompletedProcess(cmd, 0, denied_payload, "auto-denied")
+                return subprocess.CompletedProcess(cmd, 0, ok_payload, "")
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                rk_ok, rk_diag = PR_AUTOFIX.run_agy_fix("agy", "fix", work_dir=wd, model="m", effort="medium", runner=_retry_denied_then_ok)
+            self.assertTrue(rk_ok)
+            self.assertEqual(retry_calls["n"], 2)
+            self.assertIn("cid=cid-123", rk_diag)
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                dn_ok, dn_diag = PR_AUTOFIX.run_agy_fix(
+                    "agy", "fix", work_dir=wd, model="m", effort="medium",
+                    runner=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, denied_payload, "auto-denied"),
+                )
             self.assertTrue(dn_ok)
-            self.assertIn("denied=[command:Bash]", dn_diag)
+            self.assertIn("denied=[mcp:McpTool]", dn_diag)
             self.assertIn("response=(empty)", dn_diag)
 
             bad_ok, bad_msg = PR_AUTOFIX.run_agy_fix(
@@ -1354,12 +1373,27 @@ class AutopilotKitTests(unittest.TestCase):
             {"__typename": "CheckRun", "name": "PR Gate (pr-gate)", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/Acme/demo/actions/runs/1/job/10", "completedAt": "2026-12-09T10:00:10Z"},
             {"__typename": "CheckRun", "name": "Linux Tests", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "https://github.com/Acme/demo/actions/runs/1/job/11", "completedAt": "2026-12-09T10:00:05Z"},
         ]
-        r1, mem = watch.evaluate_pr("Acme/demo", {**base, "statusCheckRollup": fail_checks}, {}, fetch_log_fn=lambda _r, u: f"TAIL:{u}")
+        # Default passive mode stays quiet while Runner PR Autopilot handles bounded auto-fix
+        log_calls = {"n": 0}
+        r_pass, mem_pass = watch.evaluate_pr(
+            "Acme/demo",
+            {**base, "statusCheckRollup": fail_checks},
+            {},
+            fetch_log_fn=lambda _r, _u: (log_calls.__setitem__("n", log_calls["n"] + 1) or "SHOULD_NOT_FETCH"),
+        )
+        self.assertEqual((r_pass["action"], r_pass["cancel_schedule"], r_pass["waiting_for_autofix"]), ("noop", False, True))
+        self.assertEqual(r_pass["failed_checks_count"], 2)
+        self.assertEqual(r_pass["failed_check_names"], ["PR Gate (pr-gate)", "Linux Tests"])
+        self.assertEqual(log_calls["n"], 0)
+        self.assertEqual(mem_pass, {})
+
+        # Explicit opt-in preserves legacy one-time-per-SHA notify_pr_check_failed alert
+        r1, mem = watch.evaluate_pr("Acme/demo", {**base, "statusCheckRollup": fail_checks}, {}, fetch_log_fn=lambda _r, u: f"TAIL:{u}", notify_check_failures=True)
         self.assertEqual((r1["action"], r1["cancel_schedule"], r1["log_source"]), ("notify_pr_check_failed", False, "Linux Tests"))
         self.assertIn("job/11", r1["log_tail"])
-        r2, mem = watch.evaluate_pr("Acme/demo", {**base, "statusCheckRollup": fail_checks}, mem, fetch_log_fn=lambda _r, _u: "DUP")
+        r2, mem = watch.evaluate_pr("Acme/demo", {**base, "statusCheckRollup": fail_checks}, mem, fetch_log_fn=lambda _r, _u: "DUP", notify_check_failures=True)
         self.assertEqual((r2["action"], r2["cancel_schedule"]), ("noop", False))
-        r3, mem = watch.evaluate_pr("Acme/demo", {**base, "headRefOid": sha2, "statusCheckRollup": fail_checks}, mem, fetch_log_fn=lambda _r, _u: "NEW")
+        r3, mem = watch.evaluate_pr("Acme/demo", {**base, "headRefOid": sha2, "statusCheckRollup": fail_checks}, mem, fetch_log_fn=lambda _r, _u: "NEW", notify_check_failures=True)
         self.assertEqual((r3["action"], r3["cancel_schedule"], r3["log_tail"]), ("notify_pr_check_failed", False, "NEW"))
 
         # Stale needs-human + pause comment from sha1 ignored while sha2 is running
@@ -1874,14 +1908,14 @@ class AutopilotKitTests(unittest.TestCase):
                 return subprocess.CompletedProcess(c, 0, "", "")
             return _run
 
-        def _fail_agy(*_a, **_kw):
+        def _fail_review(*_a, **_kw):
             seen_during_review.extend(cmds)
             return None, "boom"
 
-        with mock.patch.object(PR_REV, "find_agy_executable", return_value="agy"), \
+        with mock.patch.object(PR_REV, "find_codex_executable", return_value="codex"), \
              mock.patch.object(PR_REV, "extract_git_archive_safe", return_value=(True, "")), \
              mock.patch.object(PR_REV, "compute_pr_diff_bundle", return_value=("stat", ["app/a.py"], "diff", False, "")), \
-             mock.patch.object(PR_REV, "run_agy_exec", side_effect=_fail_agy):
+             mock.patch.object(PR_REV, "run_codex_exec", side_effect=_fail_review):
             rc_err, res_err = PR_REV.run_autopilot(repo="Acme/demo", policy=base_policy, repo_root=REPO_ROOT, pr_number=100, runner=_fake_runner(base_pr), sleep_fn=lambda _s: None)
         self.assertEqual((rc_err, res_err["status"]), (1, "reviewer-error"))
         self.assertTrue(any("--remove-label" in c and "needs-human" in c for c in seen_during_review), seen_during_review)
@@ -1898,10 +1932,10 @@ class AutopilotKitTests(unittest.TestCase):
             "labels": [{"name": "needs-human"}],
             "reviews": [{"author": {"login": base_policy["review"]["bot_login"]}, "state": "APPROVED", "commit": {"oid": sha2}, "submittedAt": "2026-12-09T12:00:00Z"}],
         }
-        with mock.patch.object(PR_REV, "find_agy_executable", return_value="agy"), \
+        with mock.patch.object(PR_REV, "find_codex_executable", return_value="codex"), \
              mock.patch.object(PR_REV, "extract_git_archive_safe", return_value=(True, "")), \
              mock.patch.object(PR_REV, "compute_pr_diff_bundle", return_value=("stat", ["app/a.py"], "diff", False, "")), \
-             mock.patch.object(PR_REV, "run_agy_exec", return_value=(approved_payload, "")), \
+             mock.patch.object(PR_REV, "run_codex_exec", return_value=(approved_payload, "")), \
              mock.patch.object(PR_REV, "validate_review_payload", return_value=(approved_payload, [])), \
              mock.patch.object(PR_REV, "submit_bot_review", return_value=(True, False, "")), \
              mock.patch.object(PR_REV.merge_gate, "fetch_pr_data", return_value=(stale_gate_pr, "")), \
@@ -2340,6 +2374,326 @@ class AutopilotKitTests(unittest.TestCase):
             required_reviewers=reviewers,
         )
         self.assertFalse(res_unnamed["ok"])
+
+    def test_autofix_windows_cleanup_and_lf_normalization(self) -> None:
+        import stat
+        from unittest import mock
+
+        # 1) _safe_rmtree removes read-only files (simulating .git/objects/pack/*.idx WinError 5)
+        ro_dir = Path(tempfile.mkdtemp(prefix="kit-ro-test-"))
+        ro_file = ro_dir / "pack.idx"
+        ro_file.write_text("readonly\n", encoding="utf-8")
+        os.chmod(ro_file, stat.S_IREAD)
+        self.assertTrue(PR_AUTOFIX._safe_rmtree(ro_dir, max_retries=2, retry_delay=0.0))
+        self.assertFalse(ro_dir.exists())
+
+        # 2) _safe_rmtree(warn_only=True) absorbs persistent WinError 32 without clobbering caller return value
+        locked_dir = Path(tempfile.mkdtemp(prefix="kit-lock-test-"))
+        try:
+            err_buf = io.StringIO()
+            with mock.patch.object(PR_AUTOFIX.shutil, "rmtree", side_effect=PermissionError(32, "in use")), contextlib.redirect_stderr(err_buf):
+                removed = PR_AUTOFIX._safe_rmtree(locked_dir, max_retries=2, retry_delay=0.0, warn_only=True)
+            self.assertFalse(removed)
+            self.assertIn("failed to remove temp dir", err_buf.getvalue())
+        finally:
+            PR_AUTOFIX._safe_rmtree(locked_dir, max_retries=2, retry_delay=0.0)
+
+        # 3) normalize_fix_workspace_lf fixes BOM + CRLF on normal .py while leaving protected paths untouched for fail-closed rejection
+        repo_dir = Path(tempfile.mkdtemp(prefix="kit-lf-repo-"))
+        try:
+            def _real_git(cmd, **kw):
+                return subprocess.run(list(cmd), cwd=str(kw["cwd"]) if kw.get("cwd") else None, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+
+            _real_git(["git", "init", "-b", "main", str(repo_dir)])
+            _real_git(["git", "-C", str(repo_dir), "config", "user.name", "Tester"])
+            _real_git(["git", "-C", str(repo_dir), "config", "user.email", "tester@example.com"])
+            (repo_dir / "app").mkdir()
+            (repo_dir / "app/main.py").write_bytes(b"x = 1\n")
+            (repo_dir / "AGENTS.md").write_bytes(b"# rules\n")
+            _real_git(["git", "-C", str(repo_dir), "add", "-A"])
+            _real_git(["git", "-C", str(repo_dir), "commit", "-m", "init"])
+
+            (repo_dir / "app/main.py").write_bytes(b"\xef\xbb\xbfx = 2\r\ny = 3\r\n")
+            normed = PR_AUTOFIX.normalize_fix_workspace_lf(repo_dir, ["AGENTS.md"], runner=_real_git)
+            self.assertEqual(normed, ["app/main.py"])
+            self.assertEqual((repo_dir / "app/main.py").read_bytes(), b"x = 2\ny = 3\n")
+            touched, errs = PR_AUTOFIX.inspect_fix_workspace(repo_dir, ["AGENTS.md"], runner=_real_git)
+            self.assertEqual((touched, errs), (["app/main.py"], []))
+
+            # Protected file with CRLF is NOT auto-normalized and still triggers fail-closed rejection
+            (repo_dir / "AGENTS.md").write_bytes(b"# edited\r\n")
+            normed2 = PR_AUTOFIX.normalize_fix_workspace_lf(repo_dir, ["AGENTS.md"], runner=_real_git)
+            self.assertEqual(normed2, [])
+            self.assertIn(b"\r\n", (repo_dir / "AGENTS.md").read_bytes())
+            _, errs2 = PR_AUTOFIX.inspect_fix_workspace(repo_dir, ["AGENTS.md"], runner=_real_git)
+            self.assertTrue(any("protected path" in e for e in errs2), errs2)
+        finally:
+            PR_AUTOFIX._safe_rmtree(repo_dir, warn_only=True)
+
+    def test_autofix_fallback_chain_and_verify_self_repair(self) -> None:
+        from unittest import mock
+
+        # 1) resolve_autofix_candidates covers primary -> fallback_models -> codex & explicit disable
+        cands, err = PR_AUTOFIX.resolve_autofix_candidates(
+            {"engine": "agy", "model": "gemini-4-neon-medium", "effort": "medium"},
+            agy_bin="agy",
+            codex_bin="codex",
+        )
+        self.assertEqual(err, "")
+        self.assertEqual(
+            [(c["engine"], c["model"]) for c in cands],
+            [
+                ("agy", "gemini-4-neon-medium"),
+                ("agy", "gemini-4-carbon-medium"),
+                ("agy", "gemini-helium-medium"),
+                ("codex", ""),
+            ],
+        )
+
+        cands_min, _ = PR_AUTOFIX.resolve_autofix_candidates(
+            {"engine": "agy", "model": "gemini-4-neon-medium", "fallback_models": [], "fallback_engine": ""},
+            agy_bin="agy",
+            codex_bin="codex",
+        )
+        self.assertEqual([(c["engine"], c["model"]) for c in cands_min], [("agy", "gemini-4-neon-medium")])
+
+        cands_codex_only, err_co = PR_AUTOFIX.resolve_autofix_candidates(
+            {"engine": "agy", "model": "gemini-4-neon-medium", "fallback_engine": "codex", "fallback_codex_model": "gpt-test"},
+            agy_bin="",
+            codex_bin="codex",
+        )
+        self.assertEqual(err_co, "")
+        self.assertEqual([(c["engine"], c["model"]) for c in cands_codex_only], [("codex", "gpt-test")])
+
+        cands_none, err_none = PR_AUTOFIX.resolve_autofix_candidates({"engine": "agy"}, agy_bin="", codex_bin="")
+        self.assertEqual(cands_none, [])
+        self.assertIn("not found", err_none)
+
+        # 2) Full e2e attempt_bounded_autofix: agy 429 -> fallback agy soft-deny glitch -> codex CRLF edit ->
+        #    auto LF normalize -> verify fail #1 -> codex in-sandbox self-repair -> verify pass #2 -> commit & push
+        #    AND WinError 32 on temp cleanup does NOT mask "pushed"!
+        src_repo = Path(tempfile.mkdtemp(prefix="kit-fb-src-"))
+        try:
+            def _git_real(cmd, cwd=None):
+                return subprocess.run(list(cmd), cwd=str(cwd) if cwd else None, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+
+            _git_real(["git", "init", "-b", "main", str(src_repo)])
+            _git_real(["git", "-C", str(src_repo), "config", "user.name", "Tester"])
+            _git_real(["git", "-C", str(src_repo), "config", "user.email", "tester@example.com"])
+            (src_repo / "app").mkdir()
+            (src_repo / "app/calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8", newline="\n")
+            _git_real(["git", "-C", str(src_repo), "add", "-A"])
+            _git_real(["git", "-C", str(src_repo), "commit", "-m", "base"])
+            _git_real(["git", "-C", str(src_repo), "checkout", "-b", "fix/calc"])
+            (src_repo / "app/calc.py").write_text("def add(a, b):\n    return a - b  # bug\n", encoding="utf-8", newline="\n")
+            _git_real(["git", "-C", str(src_repo), "commit", "-am", "buggy"])
+            head_sha = _git_real(["git", "-C", str(src_repo), "rev-parse", "HEAD"]).stdout.strip()
+            _git_real(["git", "-C", str(src_repo), "update-ref", "refs/remotes/origin/fix/calc", head_sha])
+
+            policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+            policy["review"]["auto_fix"]["fallback_models"] = ["gemini-4-carbon-medium"]
+            policy["review"]["auto_fix"]["fallback_engine"] = "codex"
+            policy["review"]["auto_fix"]["max_verify_retries"] = 1
+            policy["review"]["auto_fix"]["verify_command"] = ["{python}", "-c", "import app.calc as c; assert c.add(2, 3) == 5"]
+
+            trace: list[str] = []
+            posted_bodies: list[str] = []
+            codex_calls = {"n": 0}
+            verify_calls = {"n": 0}
+
+            def _e2e_runner(cmd, **kw):
+                c = list(cmd)
+                s = " ".join(c)
+                if c[0] == "git":
+                    if " fetch " in s:
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                    return _git_real(c, cwd=kw.get("cwd"))
+                if c[0] == "gh" and "issues/55/comments" in s:
+                    return subprocess.CompletedProcess(c, 0, "[]", "")
+                if c[0] == "gh" and "git/ref/heads/" in s:
+                    return subprocess.CompletedProcess(c, 0, json.dumps({"object": {"sha": head_sha}}), "")
+                if c[0] == "agy":
+                    mod = c[c.index("--model") + 1]
+                    trace.append(f"agy:{mod}")
+                    if mod == "gemini-4-neon-medium":
+                        return subprocess.CompletedProcess(c, 3, "", "RESOURCE_EXHAUSTED (code 429)")
+                    return subprocess.CompletedProcess(c, 0, json.dumps({"status": "SUCCESS", "num_turns": 1, "denied_actions": [{"action": "mcp", "display_name": "McpFast"}], "response": ""}), "")
+                if c[0] == "codex":
+                    codex_calls["n"] += 1
+                    trace.append(f"codex:{codex_calls['n']}")
+                    wd = Path(kw["cwd"])
+                    out_p = Path(c[c.index("-o") + 1])
+                    if codex_calls["n"] == 1:
+                        # First pass writes BOM + CRLF and a still-incomplete fix so verify fails once
+                        (wd / "app/calc.py").write_bytes(b"\xef\xbb\xbfdef add(a, b):\r\n    return a + b + 1\r\n")
+                        out_p.write_text("applied initial edit", encoding="utf-8")
+                    else:
+                        # Second pass receives verify failure tail in prompt and fixes root cause cleanly
+                        self.assertIn("Previous Local Verification Failure", kw.get("input_text", ""))
+                        (wd / "app/calc.py").write_bytes(b"def add(a, b):\r\n    return a + b\r\n")
+                        out_p.write_text("fixed off-by-one after verify feedback", encoding="utf-8")
+                    return subprocess.CompletedProcess(c, 0, "", "")
+                if "gh_bot.py" in s:
+                    if " commit " in s:
+                        wd = Path(c[c.index("--repo") + 1])
+                        return _git_real(["git", "-C", str(wd), "commit", "-m", c[c.index("-m") + 1]])
+                    if " pr-comment " in s:
+                        posted_bodies.append(Path(c[c.index("--body-file") + 1]).read_text(encoding="utf-8"))
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                    if " push " in s:
+                        trace.append("push")
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                if len(c) >= 3 and c[1] == "-c" and "app.calc" in c[2]:
+                    verify_calls["n"] += 1
+                    return _git_real(c, cwd=kw.get("cwd"))
+                raise AssertionError(f"unexpected command: {c}")
+
+            orig_rmtree = PR_AUTOFIX._safe_rmtree
+            created_tds: list[Path] = []
+
+            def _simulate_locked_rmtree(path: Path, **kw):
+                if path.name.startswith("pr-autopilot-fix-"):
+                    created_tds.append(path)
+                    return False  # simulate WinError 32 warn_only=True
+                return orig_rmtree(path, **kw)
+
+            with mock.patch.object(PR_AUTOFIX, "_safe_rmtree", side_effect=_simulate_locked_rmtree), contextlib.redirect_stderr(io.StringIO()):
+                outcome, info = PR_AUTOFIX.attempt_bounded_autofix(
+                    repo="Acme/demo",
+                    pr_number=55,
+                    pr_meta={"baseRefName": "main", "headRefName": "fix/calc", "headRefOid": head_sha, "isCrossRepository": False, "labels": [], "changedFiles": 1, "title": "fix(calc): add"},
+                    pr_files=[{"filename": "app/calc.py", "additions": 1, "deletions": 1}],
+                    head_sha=head_sha,
+                    trigger="ci-failed",
+                    failure_context="AssertionError: add(2, 3) != 5",
+                    policy=policy,
+                    repo_root=src_repo,
+                    agy_bin="agy",
+                    codex_bin="codex",
+                    gh_bot_path=REPO_ROOT / "scripts/gh_bot.py",
+                    run_url="https://github.com/Acme/demo/actions/runs/99999",
+                    runner=_e2e_runner,
+                )
+            for td in created_tds:
+                orig_rmtree(td, warn_only=True)
+
+            self.assertEqual(outcome, "pushed", info)
+            self.assertEqual(info["engine"], "codex")
+            self.assertTrue(info["fallback_used"])
+            self.assertEqual(info["verify_retries_used"], 1)
+            self.assertEqual(verify_calls["n"], 2)
+            self.assertIn("agy:gemini-4-neon-medium", trace)
+            self.assertIn("agy:gemini-4-carbon-medium", trace)
+            self.assertIn("codex:1", trace)
+            self.assertIn("codex:2", trace)
+            self.assertIn("push", trace)
+            self.assertEqual(len(posted_bodies), 1)
+            for needle in ("`codex`", "已降级", "含 1 次沙盒自纠", "https://github.com/Acme/demo/actions/runs/99999"):
+                self.assertIn(needle, posted_bodies[0])
+
+            # 3) Negative: verify self-repair touching protected path is rejected fail-closed (no push)
+            def _prot_repair_runner(cmd, **kw):
+                c = list(cmd)
+                s = " ".join(c)
+                if c[0] == "codex":
+                    wd = Path(kw["cwd"])
+                    out_p = Path(c[c.index("-o") + 1])
+                    if "Previous Local Verification Failure" in kw.get("input_text", ""):
+                        (wd / "AGENTS.md").write_text("# forbidden edit\n", encoding="utf-8")
+                    else:
+                        (wd / "app/calc.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
+                    out_p.write_text("edited", encoding="utf-8")
+                    return subprocess.CompletedProcess(c, 0, "", "")
+                return _e2e_runner(c, **kw)
+
+            policy_codex = json.loads(json.dumps(policy))
+            policy_codex["review"]["auto_fix"]["engine"] = "codex"
+            policy_codex["review"]["auto_fix"]["fallback_models"] = []
+            policy_codex["review"]["auto_fix"]["fallback_engine"] = ""
+            with contextlib.redirect_stderr(io.StringIO()):
+                bad_out, bad_info = PR_AUTOFIX.attempt_bounded_autofix(
+                    repo="Acme/demo",
+                    pr_number=55,
+                    pr_meta={"baseRefName": "main", "headRefName": "fix/calc", "headRefOid": head_sha, "isCrossRepository": False, "labels": [], "changedFiles": 1, "title": "fix(calc): add"},
+                    pr_files=[{"filename": "app/calc.py", "additions": 1, "deletions": 1}],
+                    head_sha=head_sha,
+                    trigger="ci-failed",
+                    failure_context="AssertionError: add(2, 3) != 5",
+                    policy=policy_codex,
+                    repo_root=src_repo,
+                    codex_bin="codex",
+                    gh_bot_path=REPO_ROOT / "scripts/gh_bot.py",
+                    runner=_prot_repair_runner,
+                )
+            self.assertEqual((bad_out, bad_info["reason"]), ("escalate", "autofix-rejected"))
+            self.assertTrue(any("protected path" in b for b in bad_info["blockers"]), bad_info)
+        finally:
+            PR_AUTOFIX._safe_rmtree(src_repo, warn_only=True)
+
+    def test_codex_review_retry_and_autopilot_run_url(self) -> None:
+        from unittest import mock
+
+        schema = {"type": "object"}
+        verdict = {"verdict": "APPROVE", "summary": "无阻塞问题", "blocking_findings": [], "advisory_notes": []}
+
+        snap = Path(tempfile.mkdtemp(prefix="kit-codex-rev-"))
+        try:
+            (snap / "demo.py").write_text("x = 1\n", encoding="utf-8")
+
+            # 1) Retries once on transient non-zero rc within wall-clock budget and succeeds
+            calls = {"n": 0}
+            ticks = iter([100.0, 220.0])
+
+            def _flaky_codex(cmd, **_kw):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return subprocess.CompletedProcess(cmd, 1, "", "transient gateway 502")
+                out_p = Path(cmd[cmd.index("-o") + 1])
+                out_p.write_text(json.dumps(verdict, ensure_ascii=False), encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with contextlib.redirect_stderr(io.StringIO()):
+                parsed, err = PR_REV.run_codex_exec("codex", "review", snapshot_dir=snap, schema=schema, model="m", effort="medium", timeout_sec=600, runner=_flaky_codex, clock_fn=lambda: next(ticks))
+            self.assertEqual((parsed, err), (verdict, ""))
+            self.assertEqual(calls["n"], 2)
+
+            # 2) Never retries on read-only snapshot mutation or FileNotFoundError
+            calls["n"] = 0
+
+            def _mutating_codex(cmd, **_kw):
+                calls["n"] += 1
+                (snap / "demo.py").write_text("x = 999\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 1, "", "err")
+
+            out_m, err_m = PR_REV.run_codex_exec("codex", "review", snapshot_dir=snap, schema=schema, model="m", effort="medium", timeout_sec=600, runner=_mutating_codex)
+            self.assertIsNone(out_m)
+            self.assertIn("read-only integrity violation", err_m)
+            self.assertEqual(calls["n"], 1)
+
+            calls["n"] = 0
+
+            def _missing_bin(cmd, **_kw):
+                calls["n"] += 1
+                raise FileNotFoundError("codex not found")
+
+            out_fnf, err_fnf = PR_REV.run_codex_exec("codex", "review", snapshot_dir=snap, schema=schema, model="m", effort="medium", timeout_sec=600, runner=_missing_bin)
+            self.assertIsNone(out_fnf)
+            self.assertIn("codex not found", err_fnf)
+            self.assertEqual(calls["n"], 1)
+        finally:
+            PR_AUTOFIX._safe_rmtree(snap, warn_only=True)
+
+        # 3) _resolve_current_run_url prefers current PR Autopilot GITHUB_RUN_ID over upstream PR Check URL
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "55555", "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "Acme/demo"}, clear=False):
+            self.assertEqual(
+                PR_REV._resolve_current_run_url("Acme/demo", "https://github.com/Acme/demo/actions/runs/11111"),
+                "https://github.com/Acme/demo/actions/runs/55555",
+            )
+        with mock.patch.dict(os.environ, {"GITHUB_RUN_ID": ""}, clear=False):
+            self.assertEqual(
+                PR_REV._resolve_current_run_url("Acme/demo", "https://github.com/Acme/demo/actions/runs/11111"),
+                "https://github.com/Acme/demo/actions/runs/11111",
+            )
 
 
 if __name__ == "__main__":

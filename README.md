@@ -4,7 +4,7 @@
 
 **面向多 Agent 协作的通用、Fail-Closed 无人值守 GitHub PR 闭环套件**
 
-当前版本：[VERSION](VERSION)（`1.8.1`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
+当前版本：[VERSION](VERSION)（`1.9.0`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
 
 [![CI](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -46,7 +46,7 @@ flowchart LR
 | **多 Bot 凭据隔离** | `scripts/gh_bot.py` | 现签 1 小时单仓 GitHub App Installation Token；硬拦截仓内私钥/配置路径（支持跨仓 `--repo` 双重检查）；**刻意不提供 `merge` 子命令**；`push` 隔离 `core.hooksPath` 并附加 `--no-verify` |
 | **合入门禁引擎** | `scripts/merge_gate.py` | 核验 PR 为 `OPEN`、非 Draft、`MERGEABLE`、审阅 Bot 对**精确 `headRefOid`** 最新有效 `APPROVED`、全部 `PR Check`（含 `PR Gate`）通过，以及 `protected_paths` / Fork / 急停标签护栏 |
 | **无人值守闭环** | `scripts/pr_auto_review.py` | 支持 `--repo-root` 仓外运行与 `--policy` 自定义策略路径；内置纯发版 PR 快道、按 `headRefOid` 幂等去重、增量复审、严格 JSON Schema + 源码行号证据校验，异常兜底必发 `needs-human` |
-| **有界自动修复** | `scripts/_pr_autofix.py` | 最多 `max_auto_fix_rounds` 轮（默认 2 轮）；优先同盘 `RUNNER_TEMP` 隔离克隆防跨盘超时；`--sandbox` 受限编辑；先登记防重放 HTML marker 再推送；仓外 `golden_drift_compare` 漂移自动跳过修复防误回滚 |
+| **有界自动修复** | `scripts/_pr_autofix.py` | 最多 `max_auto_fix_rounds` 轮（默认 2 轮）；优先同盘 `RUNNER_TEMP` 隔离克隆与 Windows 安全清理；`agy` 无头 `--no-server --sandbox` 显式拒绝 shell/MCP/web 工具防软拒，支持主模型 → 备用 `agy` 模型 → `codex` CLI 多级降级、LF/BOM 自动归一、同沙盒本地门禁失败自纠 1 次与防重放 HTML marker；仓外 `golden_drift_compare` 漂移自动跳过修复防误回滚 |
 | **实时闭环状态卡** | `scripts/ci/pr_status_card.py` | 单条 PR 评论原地刷新 Mermaid 流程图与阶段耗时表；单调状态合并防并发回退；自动脱敏本机盘符与非 GitHub URL |
 | **原子自动发版** | `scripts/release_sync.py`<br/>`scripts/ci/auto_release_changelog.py` | 按 Conventional Commits 自动计算 SemVer、归档 `CHANGELOG.md`、精确单行更新 `README.md` 前 10 行版本徽标；支持 `AUTOPILOT_POLICY_PATH` 与 `release.verify_scripts`；3 文件白名单 + 隔离工作树校验 + 原子非强制推送 |
 | **合入后分支同步** | `scripts/sync_local.py`<br/>`scripts/ci/cleanup_merged_branches.py` | 兜底删除已合入同仓远端分支；可选在自托管机执行 `ff-only-safe` 快进主仓（绝不 `stash`/`reset`/`--force`）并仅清理无未推提交、无 `.gitignore` 残留产物的干净 worktree |
@@ -112,6 +112,9 @@ python -X utf8 -B "$KIT_DIR/scripts/ci/auto_release_changelog.py" \
 | `review.bot_login` | `"your-reviewer[bot]"` | 只读审阅 GitHub App 登录名（强校验精确 `headRefOid` 批准） |
 | `review.auto_fix.coder_login` | `"your-coder[bot]"` | 编码 / 自动修复 GitHub App 登录名 |
 | `review.auto_fix.verify_command` | `["{python}", "-m", "pytest", "-q"]` | 自动修复推送前必须通过的本地验证命令（如 `pytest` / `npm test` / `go test`） |
+| `review.auto_fix.fallback_models` | `["gemini-4-carbon-medium", "gemini-helium-medium"]` | 主修复模型遇到 429 配额耗尽或失败时依次切换的同引擎备用模型列表（设为 `[]` 可关闭） |
+| `review.auto_fix.fallback_engine` | `"codex"` | 同引擎备用模型仍失败时的跨引擎降级目标（如 `"codex"`，配合可选 `fallback_codex_model` / `fallback_codex_effort`；设为 `""` 可关闭） |
+| `review.auto_fix.max_verify_retries` | `1` | 本地 `verify_command` 失败时在同沙盒内将失败尾日志回灌自动修复引擎的自纠次数（默认 `1`，上限 `2`） |
 | `review.max_auto_fix_rounds` | `2` | 同一 PR `ci-failed` + `p0-review` 合计最大自动修复轮数 |
 | `review.block_on_severities` | `["P0"]` | 阻塞合入的严重级别列表（建议保持仅 `P0`） |
 | `merge_gate.auto_merge.dry_run` | `true` | **首次接入建议保持 `true`**，验证首条测试 PR 后再改为 `false` |
@@ -196,7 +199,8 @@ pr-autopilot-kit/
 │   ├── gh_bot.py                           # GitHub App 短时令牌签发与分权 CLI（无 merge）
 │   ├── merge_gate.py                       # Fail-Closed 精确 SHA 合入门禁
 │   ├── pr_auto_review.py                   # 受信任 main 无人值守审阅与闭环协调器
-│   ├── _pr_autofix.py                      # 有界沙盒自动修复（同盘克隆 + 防重放标记）
+│   ├── _pr_autofix.py                      # 有界沙盒自动修复（同盘克隆 + 多级降级 + 自纠 + 防重放标记）
+│   ├── pr_watch_check.py                   # 会话内只读被动 PR 监听探针（仅在终态提醒，避免与 Runner 抢修）
 │   ├── release_sync.py                     # 确定性 SemVer 归档与 3 文件白名单原子发版
 │   ├── sync_local.py                       # 本地主仓 ff-only-safe 无损快进工具
 │   └── ci/

@@ -845,34 +845,69 @@ def _extract_agy_json_envelope(raw_text: str, stderr_text: str = "") -> tuple[di
     return None, f"agy print response missing dict `structured_output` ({diag})"
 
 
-def run_codex_exec(codex_bin: str, prompt: str, *, snapshot_dir: Path, schema: dict[str, Any], model: str, effort: str, timeout_sec: int = DEFAULT_REVIEW_TIMEOUT_SEC, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> tuple[dict[str, Any] | None, str]:
+def _resolve_current_run_url(repo: str, fallback_url: str = "") -> str:
+    """Prefer current GitHub Actions `PR Autopilot` run URL over upstream trigger URL."""
+    run_id = str(os.environ.get("GITHUB_RUN_ID") or "").strip()
+    if run_id.isdigit():
+        server = str(os.environ.get("GITHUB_SERVER_URL") or "https://github.com").strip().rstrip("/")
+        gh_repo = str(os.environ.get("GITHUB_REPOSITORY") or repo or "").strip().strip("/")
+        if server and gh_repo:
+            return f"{server}/{gh_repo}/actions/runs/{run_id}"
+    return fallback_url
+
+
+def run_codex_exec(codex_bin: str, prompt: str, *, snapshot_dir: Path, schema: dict[str, Any], model: str, effort: str, timeout_sec: int = DEFAULT_REVIEW_TIMEOUT_SEC, max_attempts: int = 2, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run, clock_fn: Callable[[], float] = time.monotonic) -> tuple[dict[str, Any] | None, str]:
     before = _snapshot_tree(snapshot_dir)
-    with tempfile.TemporaryDirectory(prefix="autopilot-codex-rev-") as td:
-        sp, op = Path(td) / "review-schema.json", Path(td) / "review-output.json"
-        sp.write_text(json.dumps(schema, indent=2), encoding="utf-8")
+    attempts = max(1, int(max_attempts))
+    tmp = Path(tempfile.mkdtemp(prefix="autopilot-codex-rev-"))
+    try:
+        sp, op = tmp / "review-schema.json", tmp / "review-output.json"
+        sp.write_text(json.dumps(schema, indent=2), encoding="utf-8", newline="\n")
         cmd = [codex_bin, "exec", "-m", model, "-c", f"model_reasoning_effort={effort}", "-c", "approval_policy=never", "-s", "read-only", "--ephemeral", "--skip-git-repo-check", "--color", "never", "--output-schema", str(sp), "-o", str(op), "-C", str(snapshot_dir), "-"]
-        try:
-            proc = runner(cmd, cwd=snapshot_dir, input_text=prompt, timeout=timeout_sec)
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            return None, f"codex exec failed: {exc}"
-        if _snapshot_tree(snapshot_dir) != before:
-            return None, "read-only integrity violation: PR snapshot changed during codex exec"
-        if proc.returncode != 0:
-            return None, f"codex exec failed (rc={proc.returncode}): {(proc.stderr or proc.stdout or '').strip()[-400:]}"
-        if not op.is_file() or not (raw := op.read_text(encoding="utf-8", errors="replace").strip()):
-            return None, "codex exec wrote empty or missing review output"
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            return None, f"codex exec returned non-JSON review output: {exc}"
-        return (parsed, "") if isinstance(parsed, dict) else (None, f"codex exec returned non-object JSON: {type(parsed).__name__}")
+        tsec = max(30, int(timeout_sec))
+        deadline = clock_fn() + tsec
+        last_err = ""
+        for attempt in range(1, attempts + 1):
+            remaining = tsec if attempt == 1 else int(deadline - clock_fn())
+            if attempt > 1 and remaining < 60:
+                return None, f"{last_err} (retry skipped: only {max(0, remaining)}s remaining)"
+            op.unlink(missing_ok=True)
+            err = ""
+            try:
+                proc = runner(cmd, cwd=snapshot_dir, input_text=prompt, timeout=remaining)
+            except FileNotFoundError as exc:
+                return None, f"codex exec failed: {exc}"
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                proc = None
+                err = f"codex exec failed: {exc}"
+            if _snapshot_tree(snapshot_dir) != before:
+                return None, "read-only integrity violation: PR snapshot changed during codex exec"
+            if proc is not None:
+                if proc.returncode != 0:
+                    err = f"codex exec failed (rc={proc.returncode}): {(proc.stderr or proc.stdout or '').strip()[-400:]}"
+                elif not op.is_file() or not (raw := op.read_text(encoding="utf-8", errors="replace").strip()):
+                    err = "codex exec wrote empty or missing review output"
+                else:
+                    try:
+                        parsed = json.loads(raw)
+                    except json.JSONDecodeError as exc:
+                        err = f"codex exec returned non-JSON review output: {exc}"
+                    else:
+                        if isinstance(parsed, dict):
+                            return parsed, ""
+                        err = f"codex exec returned non-object JSON: {type(parsed).__name__}"
+            last_err = f"attempt {attempt}/{attempts}: {err}" if attempts > 1 else err
+            print(f"[pr_auto_review] {last_err}", file=sys.stderr, flush=True)
+        return None, last_err
+    finally:
+        _pr_autofix._safe_rmtree(tmp, warn_only=True)
 
 
 def run_agy_exec(agy_bin: str, prompt: str, *, snapshot_dir: Path, schema: dict[str, Any], model: str, effort: str, timeout_sec: int = DEFAULT_REVIEW_TIMEOUT_SEC, max_attempts: int = 2, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run, clock_fn: Callable[[], float] = time.monotonic) -> tuple[dict[str, Any] | None, str]:
     before = _snapshot_tree(snapshot_dir)
     attempts = max(1, int(max_attempts))
-    with tempfile.TemporaryDirectory(prefix="autopilot-agy-rev-") as td:
-        tmp = Path(td)
+    tmp = Path(tempfile.mkdtemp(prefix="autopilot-agy-rev-"))
+    try:
         sp, pp, cfg_p = tmp / "review-schema.json", tmp / "review-prompt.md", tmp / "agy-settings.json"
         sp.write_text(json.dumps(schema, indent=2), encoding="utf-8", newline="\n")
         pp.write_text(prompt, encoding="utf-8", newline="\n")
@@ -910,6 +945,8 @@ def run_agy_exec(agy_bin: str, prompt: str, *, snapshot_dir: Path, schema: dict[
             if not err.startswith(_RETRYABLE_AGY_OUTPUT_PREFIXES):
                 return None, err
         return None, last_err
+    finally:
+        _pr_autofix._safe_rmtree(tmp, warn_only=True)
 
 
 def submit_bot_review(pr_number: int, head_sha: str, verdict: str, body_markdown: str, *, role: str = "reviewer", gh_bot_path: Path = DEFAULT_GH_BOT_PATH, python_exe: str | None = None, runner: Callable[..., subprocess.CompletedProcess[str]] = _default_run) -> tuple[bool, bool, str]:
@@ -1036,7 +1073,7 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
     reviewer_role = str(rev_cfg.get("reviewer_role") or "reviewer").strip()
     engine = str(rev_cfg.get("engine") or "agy").strip().lower()
     engine_label = "AGY" if engine == "agy" else "Codex"
-    model = str(rev_cfg.get("model") or ("gemini-4-carbon-high" if engine == "agy" else "codex/gpt-6.2-sol")).strip()
+    model = str(rev_cfg.get("model") or ("gemini-4-carbon-high" if engine == "agy" else "codex/gpt-6.3-astra")).strip()
     effort = str(rev_cfg.get("effort") or ("high" if engine == "agy" else "medium")).strip()
     timeout_sec = int(rev_cfg.get("timeout_sec") or DEFAULT_REVIEW_TIMEOUT_SEC)
     max_inline = int(rev_cfg.get("max_inline_diff_bytes") or DEFAULT_MAX_INLINE_DIFF_BYTES)
@@ -1045,17 +1082,18 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
     esc_label, ready_label, in_progress_label = merge_gate.resolve_status_labels(policy)
     effective_dry_run = bool(dry_run_override) or bool(am_cfg.get("dry_run", False))
 
-    expected_sha, wf_conclusion, wf_run_id, run_url = "", "SUCCESS", "", ""
+    expected_sha, wf_conclusion, wf_run_id, trigger_run_url = "", "SUCCESS", "", ""
     if event_data is not None and "workflow_run" in event_data:
         wf = event_data.get("workflow_run") or {}
         wf_run_id = str(wf.get("id") or "").strip()
         trig_ev = str(wf.get("event") or "").strip().lower()
         if trig_ev != "pull_request":
             return 0, {"status": "skipped", "reason": f"workflow_run event={trig_ev!r} (not pull_request)"}
-        resolved_pr, expected_sha, wf_conclusion, run_url = resolve_pr_number_from_event(repo, event_data, default_branch=default_branch, runner=runner)
+        resolved_pr, expected_sha, wf_conclusion, trigger_run_url = resolve_pr_number_from_event(repo, event_data, default_branch=default_branch, runner=runner)
         pr_number = resolved_pr if pr_number is None else pr_number
         if pr_number is None:
             return 0, {"status": "skipped", "reason": "no matching open pull request found for workflow_run"}
+    run_url = _resolve_current_run_url(repo, trigger_run_url)
     if not pr_number:
         return 1, {"status": "error", "reason": "missing --pr or workflow_run event"}
 
@@ -1164,7 +1202,9 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
 
     def _run_autofix(trigger: str, base_blocker: str, pf_list: list[dict[str, Any]], ctx: str, **extra: Any) -> tuple[int, dict[str, Any]]:
         _enter_in_progress()
-        outcome, info = _invoke_autofix_safe(repo=repo, pr_number=pr_number, pr_meta=pr_meta, pr_files=pf_list, head_sha=head_sha, trigger=trigger, failure_context=ctx or base_blocker, policy=policy, repo_root=repo_root, agy_bin=find_agy_executable(codex_bin_override if engine == "agy" else ""), gh_bot_path=DEFAULT_GH_BOT_PATH, dry_run=effective_dry_run, run_url=run_url, runner=runner)
+        af_agy_bin = find_agy_executable(codex_bin_override if engine == "agy" else "")
+        af_codex_bin = find_codex_executable(codex_bin_override if engine == "codex" else "")
+        outcome, info = _invoke_autofix_safe(repo=repo, pr_number=pr_number, pr_meta=pr_meta, pr_files=pf_list, head_sha=head_sha, trigger=trigger, failure_context=ctx or base_blocker, policy=policy, repo_root=repo_root, agy_bin=af_agy_bin, codex_bin=af_codex_bin, gh_bot_path=DEFAULT_GH_BOT_PATH, dry_run=effective_dry_run, run_url=run_url, runner=runner)
         if outcome == "pushed":
             _enter_in_progress(force=True)
             return 0, {"status": "autofix-pushed", "pr": pr_number, "head_sha": head_sha, **extra, **info}
@@ -1224,8 +1264,9 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
         if not rev_bin:
             return _fail("reviewer-error", [f"`{engine}` executable not found on self-hosted runner."])
         _enter_in_progress()
-        with tempfile.TemporaryDirectory(prefix="pr-autopilot-snap-", dir=_pr_autofix._resolve_temp_dir()) as snap_td:
-            snap_dir = Path(snap_td) / "src"
+        snap_td = Path(tempfile.mkdtemp(prefix="pr-autopilot-snap-", dir=_pr_autofix._resolve_temp_dir()))
+        try:
+            snap_dir = snap_td / "src"
             ok_arch, arch_err = extract_git_archive_safe(repo_root, head_sha, snap_dir, pr_number=pr_number)
             if not ok_arch:
                 return _fail("reviewer-error", [f"Failed to isolate PR snapshot: {arch_err}"])
@@ -1246,6 +1287,8 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
             validated, val_errs = validate_review_payload(raw_v, blocking_categories=blocking_cats, repo_root=snap_dir, changed_files=changed, block_severities=block_sevs)
             if validated is None:
                 return _fail("reviewer-error", [f"{engine_label} output failed strict evidence/schema gate (fail-closed):", *val_errs])
+        finally:
+            _pr_autofix._safe_rmtree(snap_td, warn_only=True)
         body_md = render_review_markdown(validated, head_sha=head_sha, model=model, effort=effort, is_rereview=prior is not None and inc_avail, bot_login=bot_login)
         sub_ok, superseded, sub_err = submit_bot_review(pr_number, head_sha, validated["verdict"], body_md, role=reviewer_role, runner=runner)
         if superseded:
@@ -1308,7 +1351,8 @@ def _write_step_summary(result: dict[str, Any]) -> None:
     if result.get("reason"):
         lines.append(f"- **Reason**: {result['reason']}")
     if result.get("round") and result.get("max_rounds"):
-        lines.append(f"- **Auto-Fix Round**: `{result['round']}/{result['max_rounds']}` (`{result.get('trigger', '')}`)")
+        eng_info = f" via `{result.get('engine')}/{result.get('model') or 'default'}`" if result.get("engine") else ""
+        lines.append(f"- **Auto-Fix Round**: `{result['round']}/{result['max_rounds']}` (`{result.get('trigger', '')}`){eng_info}")
     if blockers := result.get("blockers") or []:
         sec_title = "Confirmation Notes" if result.get("status") == "ready-to-merge" else "Blockers"
         lines.extend([f"- **{sec_title}**:", *(f"  - {b}" for b in blockers)])
@@ -1353,7 +1397,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ev_wf = event_data.get("workflow_run") if isinstance(event_data, dict) else None
         ev_prs = ev_wf.get("pull_requests") if isinstance(ev_wf, dict) else None
         ev_pr = ev_prs[0].get("number") if isinstance(ev_prs, list) and ev_prs and isinstance(ev_prs[0], dict) and _is_positive_int(ev_prs[0].get("number")) else None
-        fail_pr, fail_sha, fail_url = args.pr or ev_pr, (str(ev_wf.get("head_sha") or "").strip() if isinstance(ev_wf, dict) else ""), (str(ev_wf.get("html_url") or "").strip() if isinstance(ev_wf, dict) else "")
+        fail_pr, fail_sha, fail_url = args.pr or ev_pr, (str(ev_wf.get("head_sha") or "").strip() if isinstance(ev_wf, dict) else ""), _resolve_current_run_url(repo, str(ev_wf.get("html_url") or "").strip() if isinstance(ev_wf, dict) else "")
         if repo and fail_pr:
             try:
                 esc_lbl, _, ip_lbl = merge_gate.resolve_status_labels(policy)
