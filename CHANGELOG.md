@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-22
+
+### Fixed
+- 修复 `tests/test_autopilot_kit.py` 中 `test_autofix_fallback_chain_and_verify_self_repair` 的模拟提交命令未显式传入 `-c user.name` / `-c user.email`，在无全局 Git 身份配置的 `ubuntu-latest` CI 环境中触发 `empty ident name` 失败的问题。
+
 ## [1.9.0] - 2026-12-22
 
 ### Features

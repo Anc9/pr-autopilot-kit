@@ -2536,7 +2536,7 @@ class AutopilotKitTests(unittest.TestCase):
                 if "gh_bot.py" in s:
                     if " commit " in s:
                         wd = Path(c[c.index("--repo") + 1])
-                        return _git_real(["git", "-C", str(wd), "commit", "-m", c[c.index("-m") + 1]])
+                        return _git_real(["git", "-C", str(wd), "-c", "user.name=Tester", "-c", "user.email=tester@example.com", "commit", "-m", c[c.index("-m") + 1]])
                     if " pr-comment " in s:
                         posted_bodies.append(Path(c[c.index("--body-file") + 1]).read_text(encoding="utf-8"))
                         return subprocess.CompletedProcess(c, 0, "", "")
