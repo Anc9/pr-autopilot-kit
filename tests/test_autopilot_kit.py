@@ -2695,6 +2695,678 @@ class AutopilotKitTests(unittest.TestCase):
                 "https://github.com/Acme/demo/actions/runs/11111",
             )
 
+    def _init_temp_git_repo(self, files: dict[str, str], *, branch: str = "fix/sample") -> tuple[Path, str, object]:
+        repo_dir = Path(tempfile.mkdtemp(prefix="kit-p01-repo-"))
+
+        def _git(cmd, cwd=None):
+            return subprocess.run(
+                list(cmd),
+                cwd=str(cwd) if cwd else None,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+
+        _git(["git", "init", "-b", "main", str(repo_dir)])
+        _git(["git", "-C", str(repo_dir), "config", "user.name", "Tester"])
+        _git(["git", "-C", str(repo_dir), "config", "user.email", "tester@example.com"])
+        for rel, content in files.items():
+            fp = repo_dir / Path(*rel.split("/"))
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8", newline="\n")
+        _git(["git", "-C", str(repo_dir), "add", "-A"])
+        _git(["git", "-C", str(repo_dir), "commit", "-m", "base"])
+        _git(["git", "-C", str(repo_dir), "checkout", "-b", branch])
+        head_sha = _git(["git", "-C", str(repo_dir), "rev-parse", "HEAD"]).stdout.strip()
+        _git(["git", "-C", str(repo_dir), "update-ref", f"refs/remotes/origin/{branch}", head_sha])
+        return repo_dir, head_sha, _git
+
+    def test_autofix_p0_review_whitelist_and_out_of_scope_rejection(self) -> None:
+        src_repo, _, _git = self._init_temp_git_repo({
+            "app/calc.py": "def add(a, b):\n    return a - b\n",
+            "app/caller.py": "from app.calc import add\n\ndef compute():\n    return add(2, None)\n",
+            "app/unrelated.py": "VALUE = 1\n",
+            "tests/test_unrelated.py": "def test_unrelated():\n    assert True\n",
+            "AGENTS.md": "# protected\n",
+        })
+        try:
+            (src_repo / "app/calc.py").write_text("def add(a, b):\n    return a - b  # pr edit\n", encoding="utf-8", newline="\n")
+            _git(["git", "-C", str(src_repo), "commit", "-am", "pr edit"])
+            head_sha = _git(["git", "-C", str(src_repo), "rev-parse", "HEAD"]).stdout.strip()
+            _git(["git", "-C", str(src_repo), "update-ref", "refs/remotes/origin/fix/sample", head_sha])
+
+            policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+            policy["review"]["auto_fix"]["engine"] = "codex"
+            policy["review"]["auto_fix"]["fallback_models"] = []
+            policy["review"]["auto_fix"]["fallback_engine"] = ""
+            policy["review"]["auto_fix"]["run_verify"] = False
+
+            review_md = PR_REV.render_review_markdown(
+                {
+                    "verdict": "REQUEST_CHANGES",
+                    "summary": "调用方传入 None 触发 TypeError",
+                    "blocking_findings": [
+                        {
+                            "severity": "P0",
+                            "category": "runtime_crash",
+                            "path": "app/caller.py",
+                            "line": 4,
+                            "in_diff": False,
+                            "title": "调用方未传有效整数导致崩溃",
+                            "evidence": "参考 `app/unrelated.py:1` 无关引用不应误放行",
+                            "repro_input": "compute()",
+                            "minimal_fix": "传入整数并补单测",
+                        }
+                    ],
+                    "advisory_notes": [],
+                },
+                head_sha=head_sha,
+                model="codex/gpt-6.3-astra",
+                effort="medium",
+            )
+
+            posted: list[str] = []
+            mode = {"case": "valid"}
+
+            def _runner(cmd, **kw):
+                c = list(cmd)
+                s = " ".join(c)
+                if c[0] == "git":
+                    if " fetch " in s:
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                    return _git(c, cwd=kw.get("cwd"))
+                if c[0] == "gh" and "issues/61/comments" in s:
+                    return subprocess.CompletedProcess(c, 0, "[]", "")
+                if c[0] == "gh" and "git/ref/heads/" in s:
+                    return subprocess.CompletedProcess(c, 0, json.dumps({"object": {"sha": head_sha}}), "")
+                if c[0] == "codex":
+                    wd = Path(kw["cwd"])
+                    out_p = Path(c[c.index("-o") + 1])
+                    if mode["case"] == "valid":
+                        (wd / "app/calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8", newline="\n")
+                        (wd / "app/caller.py").write_text("from app.calc import add\n\ndef compute():\n    return add(2, 3)\n", encoding="utf-8", newline="\n")
+                        (wd / "tests/test_caller.py").write_text("from app.caller import compute\n\ndef test_compute():\n    assert compute() == 5\n", encoding="utf-8", newline="\n")
+                        (wd / "devtools/tests").mkdir(parents=True, exist_ok=True)
+                        (wd / "devtools/tests/test_calc.py").write_text("from app.calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8", newline="\n")
+                    elif mode["case"] == "out_of_scope_prod":
+                        (wd / "app/calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8", newline="\n")
+                        (wd / "app/unrelated.py").write_text("VALUE = 2\n", encoding="utf-8", newline="\n")
+                    elif mode["case"] == "unrelated_test":
+                        (wd / "app/calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8", newline="\n")
+                        (wd / "tests/test_unrelated.py").write_text("def test_unrelated():\n    assert False\n", encoding="utf-8", newline="\n")
+                    elif mode["case"] == "delete_test":
+                        (wd / "app/calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8", newline="\n")
+                        (wd / "tests/test_unrelated.py").unlink()
+                    out_p.write_text("applied edit", encoding="utf-8")
+                    return subprocess.CompletedProcess(c, 0, "", "")
+                if "gh_bot.py" in s:
+                    if " commit " in s:
+                        wd = Path(c[c.index("--repo") + 1])
+                        return _git(["git", "-C", str(wd), "-c", "user.name=Tester", "-c", "user.email=tester@example.com", "commit", "-m", c[c.index("-m") + 1]])
+                    if " pr-comment " in s:
+                        posted.append(Path(c[c.index("--body-file") + 1]).read_text(encoding="utf-8"))
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                    if " push " in s:
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                raise AssertionError(f"unexpected command: {c}")
+
+            pr_meta = {"baseRefName": "main", "headRefName": "fix/sample", "headRefOid": head_sha, "isCrossRepository": False, "labels": [], "changedFiles": 1, "title": "fix(calc): add"}
+            pr_files = [{"filename": "app/calc.py", "additions": 1, "deletions": 1}]
+
+            # 1) Valid: PR changed_files + P0 finding target file + deterministic companion tests allowed
+            out_ok, info_ok = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=61, pr_meta=pr_meta, pr_files=pr_files, head_sha=head_sha,
+                trigger="p0-review", failure_context=review_md, policy=policy, repo_root=src_repo,
+                codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_runner,
+            )
+            self.assertEqual(out_ok, "pushed", info_ok)
+            self.assertEqual(info_ok["changed_files"], ["app/calc.py", "app/caller.py", "devtools/tests/test_calc.py", "tests/test_caller.py"])
+            self.assertEqual(info_ok["finding_ids"], ["P0:runtime_crash:app/caller.py:4"])
+            self.assertEqual(len(posted), 1)
+            self.assertIn("<!-- pr-autopilot-autofix-meta:", posted[0])
+
+            # 2) Out-of-scope production file (even when mentioned inside finding prose) -> autofix-rejected
+            for bad_case, expected_substr in (
+                ("out_of_scope_prod", "out-of-scope file modified for p0-review: app/unrelated.py"),
+                ("unrelated_test", "out-of-scope file modified for p0-review: tests/test_unrelated.py"),
+                ("delete_test", "forbidden from deleting test file: tests/test_unrelated.py"),
+            ):
+                mode["case"] = bad_case
+                out_bad, info_bad = PR_AUTOFIX.attempt_bounded_autofix(
+                    repo="Acme/demo", pr_number=61, pr_meta=pr_meta, pr_files=pr_files, head_sha=head_sha,
+                    trigger="p0-review", failure_context=review_md, policy=policy, repo_root=src_repo,
+                    codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_runner,
+                )
+                self.assertEqual((out_bad, info_bad["reason"]), ("escalate", "autofix-rejected"), (bad_case, info_bad))
+                self.assertTrue(any(expected_substr in b for b in info_bad["blockers"]), (bad_case, info_bad["blockers"]))
+        finally:
+            PR_AUTOFIX._safe_rmtree(src_repo, warn_only=True)
+
+    def test_autofix_ci_failed_log_evidence_cap_and_whitelist(self) -> None:
+        src_repo, _, _git = self._init_temp_git_repo({
+            "app/calc.py": "def add(a, b):\n    return a + b\n",
+            "pkg/caller1.py": "X1 = 1\n",
+            "pkg/caller2.py": "X2 = 2\n",
+            "pkg/caller3.py": "X3 = 3\n",
+            "pkg/caller4.py": "X4 = 4\n",
+            "other_pkg/caller1.py": "OTHER = 1\n",
+            "main.py": "TOP = 1\n",
+            "AGENTS.md": "# protected\n",
+        })
+        try:
+            (src_repo / "app/calc.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8", newline="\n")
+            _git(["git", "-C", str(src_repo), "commit", "-am", "edit calc"])
+            head_sha = _git(["git", "-C", str(src_repo), "rev-parse", "HEAD"]).stdout.strip()
+            _git(["git", "-C", str(src_repo), "update-ref", "refs/remotes/origin/fix/sample", head_sha])
+
+            policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+            policy["review"]["auto_fix"]["engine"] = "codex"
+            policy["review"]["auto_fix"]["fallback_models"] = []
+            policy["review"]["auto_fix"]["fallback_engine"] = ""
+            policy["review"]["auto_fix"]["run_verify"] = False
+
+            ci_log_3 = (
+                'Traceback (most recent call last):\n'
+                '  File "/usr/lib/python3.12/unittest/main.py", line 101, in runTests\n'
+                '  File "/home/runner/work/demo/demo/pkg/caller1.py", line 10, in run\n'
+                'D:/actions-runner/_work/demo/demo/pkg/caller2.py:25:5: TypeError\n'
+                'Error in `pkg/caller3.py:8`: mismatch\n'
+            )
+            mode = {"case": "ok_3"}
+
+            def _runner(cmd, **kw):
+                c = list(cmd)
+                s = " ".join(c)
+                if c[0] == "git":
+                    if " fetch " in s:
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                    return _git(c, cwd=kw.get("cwd"))
+                if c[0] == "gh" and "issues/62/comments" in s:
+                    return subprocess.CompletedProcess(c, 0, "[]", "")
+                if c[0] == "gh" and "git/ref/heads/" in s:
+                    return subprocess.CompletedProcess(c, 0, json.dumps({"object": {"sha": head_sha}}), "")
+                if c[0] == "codex":
+                    wd = Path(kw["cwd"])
+                    out_p = Path(c[c.index("-o") + 1])
+                    if mode["case"] == "ok_3":
+                        for rel in ("app/calc.py", "pkg/caller1.py", "pkg/caller2.py", "pkg/caller3.py"):
+                            (wd / rel).write_text("# fixed\n", encoding="utf-8", newline="\n")
+                        (wd / "tests").mkdir(exist_ok=True)
+                        (wd / "tests/test_calc.py").write_text("def test_calc():\n    assert True\n", encoding="utf-8", newline="\n")
+                    elif mode["case"] == "over_cap_4":
+                        for rel in ("pkg/caller1.py", "pkg/caller2.py", "pkg/caller3.py", "pkg/caller4.py"):
+                            (wd / rel).write_text("# fixed\n", encoding="utf-8", newline="\n")
+                    elif mode["case"] == "stdlib_main_collision":
+                        (wd / "main.py").write_text("TOP = 2\n", encoding="utf-8", newline="\n")
+                    elif mode["case"] == "substring_collision":
+                        (wd / "pkg/caller1.py").write_text("X1 = 99\n", encoding="utf-8", newline="\n")
+                    elif mode["case"] == "untracked_non_test":
+                        (wd / "pkg/new_rogue.py").write_text("ROGUE = 1\n", encoding="utf-8", newline="\n")
+                    out_p.write_text("edited", encoding="utf-8")
+                    return subprocess.CompletedProcess(c, 0, "", "")
+                if "gh_bot.py" in s:
+                    if " commit " in s:
+                        wd = Path(c[c.index("--repo") + 1])
+                        return _git(["git", "-C", str(wd), "-c", "user.name=Tester", "-c", "user.email=tester@example.com", "commit", "-m", c[c.index("-m") + 1]])
+                    if " pr-comment " in s or " push " in s:
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                raise AssertionError(f"unexpected command: {c}")
+
+            pr_meta = {"baseRefName": "main", "headRefName": "fix/sample", "headRefOid": head_sha, "isCrossRepository": False, "labels": [], "changedFiles": 1, "title": "fix(calc): ci"}
+            pr_files = [{"filename": "app/calc.py", "additions": 1, "deletions": 1}]
+
+            # 1) <= 3 CI-log-cited in-repo files + companion test file passes cleanly
+            out_ok, info_ok = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=62, pr_meta=pr_meta, pr_files=pr_files, head_sha=head_sha,
+                trigger="ci-failed", failure_context=ci_log_3, policy=policy, repo_root=src_repo,
+                codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_runner,
+            )
+            self.assertEqual(out_ok, "pushed", info_ok)
+            self.assertEqual(info_ok["changed_files"], ["app/calc.py", "pkg/caller1.py", "pkg/caller2.py", "pkg/caller3.py", "tests/test_calc.py"])
+
+            # 2) 4 extra CI-log files (> 3 cap) -> autofix-rejected
+            mode["case"] = "over_cap_4"
+            out_4, info_4 = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=62, pr_meta=pr_meta, pr_files=pr_files, head_sha=head_sha,
+                trigger="ci-failed", failure_context=ci_log_3 + "\npkg/caller4.py:12: error\n",
+                policy=policy, repo_root=src_repo, codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_runner,
+            )
+            self.assertEqual((out_4, info_4["reason"]), ("escalate", "autofix-rejected"))
+            self.assertTrue(any("modified 4 extra CI-referenced files (max 3 allowed)" in b for b in info_4["blockers"]), info_4)
+
+            # 3) Stdlib `/usr/lib/.../unittest/main.py` does NOT authorize repo top-level `main.py`
+            mode["case"] = "stdlib_main_collision"
+            out_sm, info_sm = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=62, pr_meta=pr_meta, pr_files=pr_files, head_sha=head_sha,
+                trigger="ci-failed", failure_context=ci_log_3, policy=policy, repo_root=src_repo,
+                codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_runner,
+            )
+            self.assertEqual((out_sm, info_sm["reason"]), ("escalate", "autofix-rejected"))
+            self.assertTrue(any("without CI failure log evidence: main.py" in b for b in info_sm["blockers"]), info_sm)
+
+            # 4) `other_pkg/caller1.py` in log does NOT authorize `pkg/caller1.py` via suffix collision
+            mode["case"] = "substring_collision"
+            out_sub, info_sub = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=62, pr_meta=pr_meta, pr_files=pr_files, head_sha=head_sha,
+                trigger="ci-failed", failure_context="FAIL in other_pkg/caller1.py:4\n", policy=policy, repo_root=src_repo,
+                codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_runner,
+            )
+            self.assertEqual((out_sub, info_sub["reason"]), ("escalate", "autofix-rejected"))
+            self.assertTrue(any("without CI failure log evidence: pkg/caller1.py" in b for b in info_sub["blockers"]), info_sub)
+
+            # 5) Brand-new untracked non-test file is rejected even if its string appears in log
+            mode["case"] = "untracked_non_test"
+            out_new, info_new = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=62, pr_meta=pr_meta, pr_files=pr_files, head_sha=head_sha,
+                trigger="ci-failed", failure_context="missing pkg/new_rogue.py\n", policy=policy, repo_root=src_repo,
+                codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_runner,
+            )
+            self.assertEqual((out_new, info_new["reason"]), ("escalate", "autofix-rejected"))
+        finally:
+            PR_AUTOFIX._safe_rmtree(src_repo, warn_only=True)
+
+    def test_autofix_r2_context_injection_and_legacy_marker_compat(self) -> None:
+        src_repo, _, _git = self._init_temp_git_repo({
+            "app/calc.py": "def add(a, b):\n    return a - b\n\ndef mul(a, b):\n    return a + b\n",
+        })
+        try:
+            (src_repo / "app/calc.py").write_text(
+                "def add(a, b):\n    return a - b  # bug1\n\ndef mul(a, b):\n    return a + b  # bug2\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            _git(["git", "-C", str(src_repo), "commit", "-am", "introduce 2 bugs"])
+            sha1 = _git(["git", "-C", str(src_repo), "rev-parse", "HEAD"]).stdout.strip()
+            _git(["git", "-C", str(src_repo), "update-ref", "refs/remotes/origin/fix/sample", sha1])
+
+            policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+            policy["review"]["auto_fix"]["engine"] = "codex"
+            policy["review"]["auto_fix"]["fallback_models"] = []
+            policy["review"]["auto_fix"]["fallback_engine"] = ""
+            policy["review"]["auto_fix"]["verify_command"] = ["{python}", "-c", "import app.calc"]
+
+            r1_findings = [
+                {"severity": "P0", "category": "runtime_crash", "path": "app/calc.py", "line": 2, "title": "add 减法错误", "evidence": "e", "repro_input": "r", "minimal_fix": "m"},
+                {"severity": "P0", "category": "logic_or_protocol_error", "path": "app/calc.py", "line": 5, "title": "mul 加法错误", "evidence": "e", "repro_input": "r", "minimal_fix": "m"},
+            ]
+            r1_md = PR_REV.render_review_markdown({"verdict": "REQUEST_CHANGES", "summary": "两处错误", "blocking_findings": r1_findings, "advisory_notes": []}, head_sha=sha1, model="m", effort="medium")
+
+            comments_db: list[dict[str, object]] = []
+            captured_prompts: list[str] = []
+            live_tip = {"sha": sha1}
+
+            def _runner(cmd, **kw):
+                c = list(cmd)
+                s = " ".join(c)
+                if c[0] == "git":
+                    if " fetch " in s:
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                    return _git(c, cwd=kw.get("cwd"))
+                if c[0] == "gh" and "issues/63/comments" in s:
+                    return subprocess.CompletedProcess(c, 0, json.dumps(comments_db), "")
+                if c[0] == "gh" and "git/ref/heads/" in s:
+                    return subprocess.CompletedProcess(c, 0, json.dumps({"object": {"sha": live_tip["sha"]}}), "")
+                if c[0] == "codex":
+                    captured_prompts.append(str(kw.get("input_text") or ""))
+                    wd = Path(kw["cwd"])
+                    out_p = Path(c[c.index("-o") + 1])
+                    if len(captured_prompts) == 1:
+                        # Round 1 fixes add() and shifts line count by 1, leaving mul() unclosed
+                        (wd / "app/calc.py").write_text(
+                            "# r1 fix header\ndef add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a + b  # bug2\n",
+                            encoding="utf-8",
+                            newline="\n",
+                        )
+                    else:
+                        (wd / "app/calc.py").write_text(
+                            "# r1 fix header\ndef add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n",
+                            encoding="utf-8",
+                            newline="\n",
+                        )
+                    out_p.write_text("fixed", encoding="utf-8")
+                    return subprocess.CompletedProcess(c, 0, "", "")
+                if "gh_bot.py" in s:
+                    if " commit " in s:
+                        wd = Path(c[c.index("--repo") + 1])
+                        proc = _git(["git", "-C", str(wd), "-c", "user.name=Tester", "-c", "user.email=tester@example.com", "commit", "-m", c[c.index("-m") + 1]])
+                        new_oid = _git(["git", "-C", str(wd), "rev-parse", "HEAD"]).stdout.strip()
+                        # Mirror committed object back to src_repo so R2 clone sees R1 commit history
+                        _git(["git", "-C", str(src_repo), "fetch", "--no-tags", str(wd), f"{new_oid}:refs/remotes/origin/fix/sample"])
+                        return proc
+                    if " pr-comment " in s:
+                        body = Path(c[c.index("--body-file") + 1]).read_text(encoding="utf-8")
+                        comments_db.append({"user": {"login": "pr-coder[bot]"}, "body": body})
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                    if " push " in s:
+                        wd = Path(c[c.index("--repo") + 1])
+                        live_tip["sha"] = _git(["git", "-C", str(wd), "rev-parse", "HEAD"]).stdout.strip()
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                if len(c) >= 3 and c[1] == "-c" and "import app.calc" in c[2]:
+                    return _git(c, cwd=kw.get("cwd"))
+                raise AssertionError(f"unexpected command: {c}")
+
+            pr_files = [{"filename": "app/calc.py", "additions": 2, "deletions": 2}]
+            out1, info1 = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=63,
+                pr_meta={"baseRefName": "main", "headRefName": "fix/sample", "headRefOid": sha1, "isCrossRepository": False, "labels": [], "changedFiles": 1, "title": "fix(calc): ops"},
+                pr_files=pr_files, head_sha=sha1, trigger="p0-review", failure_context=r1_md, review_findings=r1_findings,
+                policy=policy, repo_root=src_repo, codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_runner,
+            )
+            self.assertEqual(out1, "pushed", info1)
+            sha2 = info1["fix_sha"]
+            self.assertNotEqual(sha1, sha2)
+
+            # Verify structured round metadata + legacy marker compatibility (no double count)
+            trusted = PR_AUTOFIX.trusted_marker_authors("Acme/demo")
+            used_cnt, seen_set = PR_AUTOFIX.parse_autofix_markers_from_comments(comments_db, 63, trusted_authors=trusted)
+            self.assertEqual((used_cnt, seen_set), (1, {sha1}))
+            parsed_rounds = PR_AUTOFIX.parse_autofix_rounds_from_comments(comments_db, 63, trusted_authors=trusted)
+            self.assertEqual(len(parsed_rounds), 1)
+            self.assertEqual(parsed_rounds[0]["fix_sha"], sha2)
+            self.assertEqual(parsed_rounds[0]["verify_result"], "passed")
+            self.assertEqual(len(parsed_rounds[0]["finding_ids"]), 2)
+
+            # Legacy-only marker comment also parses cleanly
+            legacy_only = [{
+                "user": {"login": "pr-coder[bot]"},
+                "body": f"{PR_AUTOFIX.autofix_marker(99, 1, 'e' * 40, 'ci-failed')}\n- **基准 SHA**：`eeeeeeeeeeee` → **修复 SHA**：`ffffffffffff`\n",
+            }]
+            leg_rounds = PR_AUTOFIX.parse_autofix_rounds_from_comments(legacy_only, 99, trusted_authors=trusted)
+            self.assertEqual((leg_rounds[0]["round"], leg_rounds[0]["fix_sha"], leg_rounds[0]["verify_result"]), (1, "ffffffffffff", "unknown"))
+
+            # Round 2: first finding closed, second finding shifted to line 6 -> fingerprint differs, R2 runs with full R1 summary
+            r2_findings = [
+                {"severity": "P0", "category": "logic_or_protocol_error", "path": "app/calc.py", "line": 6, "title": "mul 加法错误", "evidence": "e", "repro_input": "r", "minimal_fix": "m"},
+            ]
+            r2_md = PR_REV.render_review_markdown({"verdict": "REQUEST_CHANGES", "summary": "剩 1 处错误", "blocking_findings": r2_findings, "advisory_notes": []}, head_sha=sha2, model="m", effort="medium")
+            out2, info2 = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=63,
+                pr_meta={"baseRefName": "main", "headRefName": "fix/sample", "headRefOid": sha2, "isCrossRepository": False, "labels": [], "changedFiles": 1, "title": "fix(calc): ops"},
+                pr_files=pr_files, head_sha=sha2, trigger="p0-review", failure_context=r2_md, review_findings=r2_findings,
+                policy=policy, repo_root=src_repo, codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_runner,
+            )
+            self.assertEqual(out2, "pushed", info2)
+            self.assertEqual(info2["round"], 2)
+            self.assertEqual(info2["round_meta"]["supersedes"], sha2)
+            self.assertEqual(len(captured_prompts), 2)
+            r2_prompt = captured_prompts[1]
+            for expected_in_r2 in (
+                "## Prior Auto-Fix Round Summary (Round 1)",
+                f"`{sha1[:12]}..{sha2[:12]}`",
+                "**Prior Trigger**: `p0-review`",
+                "**Prior Local Verification**: `passed`",
+                "**Carry-Over Unclosed Findings**: `P0:logic_or_protocol_error:app/calc.py:6`",
+                "+# r1 fix header",
+                "+    return a + b",
+            ):
+                self.assertIn(expected_in_r2, r2_prompt)
+        finally:
+            PR_AUTOFIX._safe_rmtree(src_repo, warn_only=True)
+
+    def test_autofix_same_fingerprint_circuit_breaker_escalates_needs_human(self) -> None:
+        # 1) Normalized fingerprint invariance under timestamp / SHA / line-number drift & sensitivity to distinct bugs
+        log_r1 = (
+            "2026-12-24T10:00:01.111Z Run #1001 commit aaaaaaaaaaaa\n"
+            "FAIL: test_add (tests.test_calc.CalcTests.test_add)\n"
+            '  File "/home/runner/work/demo/demo/app/calc.py", line 12, in add\n'
+            "AssertionError: 5 != 6\n"
+            "Process completed with exit code 1.\n"
+        )
+        log_r2_same = (
+            "2026-12-24T10:08:55.999Z Run #1002 commit bbbbbbbbbbbb\n"
+            "FAIL: test_add (tests.test_calc.CalcTests.test_add)\n"
+            '  File "/home/runner/work/demo/demo/app/calc.py", line 16, in add\n'
+            "AssertionError: 5 != 6\n"
+            "Process completed with exit code 1.\n"
+        )
+        log_r2_diff = log_r2_same.replace("AssertionError", "ZeroDivisionError")
+        fp1 = PR_AUTOFIX.compute_failure_fingerprint("ci-failed", log_r1)
+        fp2 = PR_AUTOFIX.compute_failure_fingerprint("ci-failed", log_r2_same)
+        fp_diff = PR_AUTOFIX.compute_failure_fingerprint("ci-failed", log_r2_diff)
+        self.assertEqual(fp1, fp2)
+        self.assertNotEqual(fp1, fp_diff)
+
+        p0_f1 = [{"severity": "P0", "category": "runtime_crash", "path": "app/calc.py", "line": 12, "title": "空输入未判空"}]
+        p0_f2_shifted = [{"severity": "P0", "category": "runtime_crash", "path": "app/calc.py", "line": 18, "title": "空输入未判空"}]
+        self.assertEqual(
+            PR_AUTOFIX.compute_failure_fingerprint("p0-review", "", review_findings=p0_f1),
+            PR_AUTOFIX.compute_failure_fingerprint("p0-review", "", review_findings=p0_f2_shifted),
+        )
+
+        # 2) End-to-end run_autopilot on Round 2 trips circuit breaker -> needs-human WITHOUT cloning or calling LLM
+        policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        sha1, sha2 = "1" * 40, "2" * 40
+        r1_meta = PR_AUTOFIX.build_round_metadata(
+            pr_number=64, round_num=1, base_sha=sha1, fix_sha=sha2, trigger="ci-failed",
+            finding_ids=["step:test_add", "err:AssertionError", "file:app/calc.py"],
+            changed_files=["app/calc.py"], verify_result="passed", failure_fingerprint=fp1,
+        )
+        r1_comment = {
+            "user": {"login": "pr-coder[bot]"},
+            "body": f"{PR_AUTOFIX.autofix_marker(64, 1, sha1, 'ci-failed')}\n{PR_AUTOFIX.autofix_round_meta_marker(r1_meta)}\n",
+        }
+        overview = {
+            "number": 64, "title": "fix(calc): add", "url": "https://github.com/Acme/demo/pull/64",
+            "state": "OPEN", "isDraft": False, "headRefName": "fix/calc", "headRefOid": sha2,
+            "baseRefName": "main", "isCrossRepository": False, "author": {"login": "Anc9"},
+            "labels": [], "changedFiles": 1, "reviews": [],
+        }
+        ev = {
+            "workflow_run": {
+                "id": 2002, "event": "pull_request", "head_sha": sha2, "conclusion": "failure",
+                "html_url": "https://github.com/Acme/demo/actions/runs/2002",
+                "pull_requests": [{"number": 64, "base": {"ref": "main"}}],
+            }
+        }
+        escalated: list[tuple[str, list[str]]] = []
+
+        def _cb_runner(cmd, **_kw):
+            c = list(cmd)
+            s = " ".join(c)
+            if "issues/64/comments" in s:
+                return subprocess.CompletedProcess(c, 0, json.dumps([r1_comment]), "")
+            if "--log-failed" in s:
+                return subprocess.CompletedProcess(c, 0, log_r2_same, "")
+            if c[0] in ("git", "agy", "codex"):
+                raise AssertionError(f"circuit breaker must trip before git clone or LLM execution: {c}")
+            return subprocess.CompletedProcess(c, 0, "", "")
+
+        with (
+            mock.patch.object(PR_REV, "fetch_pr_overview", return_value=(overview, "")),
+            mock.patch.object(PR_REV.merge_gate, "fetch_pr_files", return_value=([{"filename": "app/calc.py", "additions": 1, "deletions": 1}], "")),
+            mock.patch.object(PR_REV, "escalate_needs_human", side_effect=lambda _r, _p, _s, st, bl, **_k: escalated.append((st, list(bl)))),
+        ):
+            rc, res = PR_REV.run_autopilot(repo="Acme/demo", policy=policy, event_data=ev, codex_bin_override="agy", runner=_cb_runner)
+
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["status"], "needs-human")
+        self.assertEqual(res["reason"], "autofix-circuit-breaker")
+        self.assertEqual(res["failure_fingerprint"], fp2)
+        self.assertEqual(res["rounds_used"], 1)
+        self.assertEqual(len(escalated), 1)
+        self.assertEqual(escalated[0][0], "autofix-circuit-breaker")
+        self.assertTrue(any("identical normalized failure fingerprint" in b for b in escalated[0][1]))
+
+    def test_autofix_stale_head_and_base_sha_round_idempotency(self) -> None:
+        src_repo, _, _git = self._init_temp_git_repo({"app/calc.py": "def add(a, b):\n    return a - b\n"})
+        try:
+            (src_repo / "app/calc.py").write_text("def add(a, b):\n    return a - b  # bug\n", encoding="utf-8", newline="\n")
+            _git(["git", "-C", str(src_repo), "commit", "-am", "bug"])
+            sha1 = _git(["git", "-C", str(src_repo), "rev-parse", "HEAD"]).stdout.strip()
+            _git(["git", "-C", str(src_repo), "update-ref", "refs/remotes/origin/fix/sample", sha1])
+            sha2, sha3 = "b" * 40, "c" * 40
+
+            policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+            policy["review"]["auto_fix"]["engine"] = "codex"
+            policy["review"]["auto_fix"]["fallback_models"] = []
+            policy["review"]["auto_fix"]["fallback_engine"] = ""
+            policy["review"]["auto_fix"]["run_verify"] = False
+            pr_meta = {"baseRefName": "main", "headRefName": "fix/sample", "headRefOid": sha1, "isCrossRepository": False, "labels": [], "changedFiles": 1, "title": "fix: idemp"}
+            pr_files = [{"filename": "app/calc.py", "additions": 1, "deletions": 1}]
+
+            # 1) Existing base_sha+round claim (even on round 2 == max_rounds) returns superseded without invoking git/LLM
+            r1_cm = {"user": {"login": "pr-coder[bot]"}, "body": PR_AUTOFIX.autofix_marker(65, 1, sha1, "ci-failed")}
+            r2_cm = {"user": {"login": "pr-coder[bot]"}, "body": PR_AUTOFIX.autofix_marker(65, 2, sha2, "ci-failed")}
+
+            def _preclaimed_runner(comments_list):
+                def _run(cmd, **_kw):
+                    if "issues/65/comments" in " ".join(cmd):
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps(comments_list), "")
+                    raise AssertionError(f"must short-circuit idempotently before git/LLM: {cmd}")
+                return _run
+
+            out_dup1, info_dup1 = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=65, pr_meta=pr_meta, pr_files=pr_files, head_sha=sha1,
+                trigger="ci-failed", failure_context="FAIL 1", policy=policy, repo_root=src_repo,
+                codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_preclaimed_runner([r1_cm]),
+            )
+            self.assertEqual(out_dup1, "superseded", info_dup1)
+            self.assertEqual(info_dup1["round"], 1)
+
+            out_dup2, info_dup2 = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=65, pr_meta={**pr_meta, "headRefOid": sha2}, pr_files=pr_files, head_sha=sha2,
+                trigger="ci-failed", failure_context="FAIL 2", policy=policy, repo_root=src_repo,
+                codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_preclaimed_runner([r1_cm, r2_cm]),
+            )
+            self.assertEqual(out_dup2, "superseded", info_dup2)
+            self.assertEqual(info_dup2["round"], 2)
+
+            # Whereas genuinely unfixed post-R2 head sha3 still triggers autofix-exhausted -> needs-human
+            out_exh, info_exh = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=65, pr_meta={**pr_meta, "headRefOid": sha3}, pr_files=pr_files, head_sha=sha3,
+                trigger="ci-failed", failure_context="FAIL 3", policy=policy, repo_root=src_repo,
+                codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_preclaimed_runner([r1_cm, r2_cm]),
+            )
+            self.assertEqual((out_exh, info_exh["reason"]), ("escalate", "autofix-exhausted"))
+
+            # 2) Concurrent runner claims (sha1, round=1) while local codex edit is running -> pre-push re-check returns superseded (0 duplicate comments/pushes)
+            comment_queries = {"n": 0}
+
+            def _concurrent_claim_runner(cmd, **kw):
+                c = list(cmd)
+                s = " ".join(c)
+                if c[0] == "git":
+                    if " fetch " in s:
+                        return subprocess.CompletedProcess(c, 0, "", "")
+                    return _git(c, cwd=kw.get("cwd"))
+                if c[0] == "gh" and "issues/65/comments" in s:
+                    comment_queries["n"] += 1
+                    payload = [] if comment_queries["n"] == 1 else [r1_cm]
+                    return subprocess.CompletedProcess(c, 0, json.dumps(payload), "")
+                if c[0] == "gh" and "git/ref/heads/" in s:
+                    return subprocess.CompletedProcess(c, 0, json.dumps({"object": {"sha": sha1}}), "")
+                if c[0] == "codex":
+                    wd = Path(kw["cwd"])
+                    (wd / "app/calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8", newline="\n")
+                    Path(c[c.index("-o") + 1]).write_text("fixed", encoding="utf-8")
+                    return subprocess.CompletedProcess(c, 0, "", "")
+                if "gh_bot.py" in s:
+                    raise AssertionError(f"must not commit/comment/push after concurrent round claim: {c}")
+                raise AssertionError(f"unexpected command: {c}")
+
+            out_race, info_race = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=65, pr_meta=pr_meta, pr_files=pr_files, head_sha=sha1,
+                trigger="ci-failed", failure_context="FAIL", policy=policy, repo_root=src_repo,
+                codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_concurrent_claim_runner,
+            )
+            self.assertEqual(out_race, "superseded", info_race)
+            self.assertIn("concurrent auto-fix claim", info_race["reason"])
+            self.assertEqual(comment_queries["n"], 2)
+
+            # 3) Stale remote head before push -> returns superseded without committing or pushing
+            def _stale_tip_runner(cmd, **kw):
+                c = list(cmd)
+                s = " ".join(c)
+                if c[0] == "gh" and "git/ref/heads/" in s:
+                    return subprocess.CompletedProcess(c, 0, json.dumps({"object": {"sha": sha2}}), "")
+                if c[0] == "gh" and "issues/65/comments" in s:
+                    return subprocess.CompletedProcess(c, 0, "[]", "")
+                return _concurrent_claim_runner(c, **kw)
+
+            out_stale, info_stale = PR_AUTOFIX.attempt_bounded_autofix(
+                repo="Acme/demo", pr_number=65, pr_meta=pr_meta, pr_files=pr_files, head_sha=sha1,
+                trigger="ci-failed", failure_context="FAIL", policy=policy, repo_root=src_repo,
+                codex_bin="codex", gh_bot_path=REPO_ROOT / "scripts/gh_bot.py", runner=_stale_tip_runner,
+            )
+            self.assertEqual(out_stale, "superseded", info_stale)
+            self.assertIn("PR head moved before push", info_stale["reason"])
+        finally:
+            PR_AUTOFIX._safe_rmtree(src_repo, warn_only=True)
+
+    def test_p0_fix_requires_exact_head_rereview_before_merge_gate(self) -> None:
+        policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+        policy["merge_gate"]["auto_merge"]["fast_track_doc_pr"] = True
+        sha0, sha1, sha2 = "0" * 40, "1" * 40, "2" * 40
+        reviewers = MERGE_GATE.reviewer_logins_for("pr-reviewer[bot]")
+        green_rollup = [{"__typename": "CheckRun", "workflowName": "PR Check", "name": "PR Gate (pr-gate)", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+
+        # 1) evaluate_merge_gate(require_review=False) STILL blocks new head sha2 when prior CHANGES_REQUESTED (or dismissed REQUEST_CHANGES) exists
+        for prior_rev in (
+            {"author": {"login": "pr-reviewer[bot]"}, "state": "CHANGES_REQUESTED", "commit": {"oid": sha1}, "submittedAt": "2026-12-24T01:00:00Z"},
+            {"author": {"login": "pr-reviewer[bot]"}, "state": "DISMISSED", "body": "### 自动只读审阅：请求修改 · `REQUEST_CHANGES`", "commit": {"oid": sha1}, "submittedAt": "2026-12-24T01:00:00Z"},
+        ):
+            pr_unreviewed_new_head = {
+                "state": "OPEN", "isDraft": False, "headRefOid": sha2, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+                "reviews": [
+                    {"author": {"login": "pr-reviewer[bot]"}, "state": "APPROVED", "commit": {"oid": sha0}, "submittedAt": "2026-12-24T00:10:00Z"},
+                    prior_rev,
+                ],
+                "statusCheckRollup": green_rollup,
+            }
+            verdict_blocked = MERGE_GATE.evaluate_merge_gate(pr_unreviewed_new_head, required_reviewers=reviewers, require_review=False)
+            self.assertFalse(verdict_blocked["ok"], verdict_blocked)
+            self.assertTrue(any("exact-head re-review required after prior CHANGES_REQUESTED" in b for b in verdict_blocked["blockers"]), verdict_blocked)
+
+        # Adding exact-head APPROVED on sha2 satisfies the gate
+        pr_approved_new_head = {
+            "state": "OPEN", "isDraft": False, "headRefOid": sha2, "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+            "reviews": [
+                {"author": {"login": "pr-reviewer[bot]"}, "state": "CHANGES_REQUESTED", "commit": {"oid": sha1}, "submittedAt": "2026-12-24T01:00:00Z"},
+                {"author": {"login": "pr-reviewer[bot]"}, "state": "APPROVED", "commit": {"oid": sha2}, "submittedAt": "2026-12-24T02:00:00Z"},
+            ],
+            "statusCheckRollup": green_rollup,
+        }
+        self.assertTrue(MERGE_GATE.evaluate_merge_gate(pr_approved_new_head, required_reviewers=reviewers, require_review=True)["ok"])
+
+        # 2) run_autopilot suppresses doc-fast-track AND blocks --skip-review on sha2 after prior P0 CHANGES_REQUESTED
+        doc_only_files = [{"filename": "docs/guide.md", "additions": 2, "deletions": 0}]
+        overview_sha2 = {
+            "number": 66, "title": "docs(guide): update after p0 revert", "url": "https://github.com/Anc9/pr-autopilot-kit/pull/66",
+            "state": "OPEN", "isDraft": False, "headRefName": "docs/p0", "headRefOid": sha2, "baseRefName": "main",
+            "isCrossRepository": False, "author": {"login": "Anc9"}, "labels": [], "changedFiles": 1,
+            "reviews": [{"author": {"login": "pr-reviewer[bot]"}, "state": "CHANGES_REQUESTED", "commit": {"oid": sha1}, "submittedAt": "2026-12-24T01:00:00Z", "body": "P0 issue"}],
+        }
+        with (
+            mock.patch.object(PR_REV, "fetch_pr_overview", return_value=(overview_sha2, "")),
+            mock.patch.object(PR_REV.merge_gate, "fetch_pr_files", return_value=(doc_only_files, "")),
+            mock.patch.object(PR_REV, "escalate_needs_human"),
+            mock.patch.object(PR_REV.merge_gate, "execute_squash_merge", side_effect=AssertionError("must never merge without exact-head re-review")),
+        ):
+            rc_skip, res_skip = PR_REV.run_autopilot(repo="Anc9/pr-autopilot-kit", policy=policy, pr_number=66, skip_review=True, runner=lambda c, **_k: subprocess.CompletedProcess(c, 0, "", ""))
+        self.assertEqual((rc_skip, res_skip["status"], res_skip["reason"]), (0, "needs-human", "merge-blocked"), res_skip)
+        self.assertTrue(any("exact-head re-review approval" in b for b in res_skip["blockers"]), res_skip)
+
+        # Without skip_review, doc-fast-track is NOT taken — AI review runs on sha2 and merges only after exact-head APPROVE
+        review_ran = {"called": False}
+        approved_gate = {**pr_approved_new_head, "baseRefName": "main", "isCrossRepository": False, "labels": [], "changedFiles": 1}
+        with (
+            mock.patch.object(PR_REV, "fetch_pr_overview", return_value=(overview_sha2, "")),
+            mock.patch.object(PR_REV.merge_gate, "fetch_pr_files", return_value=(doc_only_files, "")),
+            mock.patch.object(PR_REV, "find_codex_executable", return_value="codex"),
+            mock.patch.object(PR_REV, "extract_git_archive_safe", return_value=(True, "")),
+            mock.patch.object(PR_REV, "compute_pr_diff_bundle", return_value=("1 file", ["docs/guide.md"], "+ok", False, "")),
+            mock.patch.object(PR_REV, "compute_incremental_diff", return_value=("+ok", False, True)),
+            mock.patch.object(PR_REV, "run_codex_exec", side_effect=lambda *_a, **_k: (review_ran.__setitem__("called", True) or {"verdict": "APPROVE", "summary": "前序 P0 已关闭", "blocking_findings": [], "advisory_notes": []}, "")),
+            mock.patch.object(PR_REV, "submit_bot_review", return_value=(True, False, "")),
+            mock.patch.object(PR_REV, "_fetch_merge_gate_with_retry", return_value=(approved_gate, "")),
+            mock.patch.object(PR_REV.merge_gate, "execute_squash_merge", return_value=(True, "merged")),
+        ):
+            rc_ft, res_ft = PR_REV.run_autopilot(repo="Anc9/pr-autopilot-kit", policy=policy, pr_number=66, runner=lambda c, **_k: subprocess.CompletedProcess(c, 0, "", ""))
+        self.assertTrue(review_ran["called"])
+        self.assertEqual((rc_ft, res_ft["status"], res_ft["review_action"]), (0, "merged", "submitted"), res_ft)
+
 
 if __name__ == "__main__":
     unittest.main()

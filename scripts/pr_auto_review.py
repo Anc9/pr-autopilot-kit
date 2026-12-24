@@ -1200,11 +1200,11 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
             files_cache = merge_gate.fetch_pr_files(repo, pr_number)
         return files_cache
 
-    def _run_autofix(trigger: str, base_blocker: str, pf_list: list[dict[str, Any]], ctx: str, **extra: Any) -> tuple[int, dict[str, Any]]:
+    def _run_autofix(trigger: str, base_blocker: str, pf_list: list[dict[str, Any]], ctx: str, *, review_findings: Sequence[dict[str, Any]] | None = None, **extra: Any) -> tuple[int, dict[str, Any]]:
         _enter_in_progress()
         af_agy_bin = find_agy_executable(codex_bin_override if engine == "agy" else "")
         af_codex_bin = find_codex_executable(codex_bin_override if engine == "codex" else "")
-        outcome, info = _invoke_autofix_safe(repo=repo, pr_number=pr_number, pr_meta=pr_meta, pr_files=pf_list, head_sha=head_sha, trigger=trigger, failure_context=ctx or base_blocker, policy=policy, repo_root=repo_root, agy_bin=af_agy_bin, codex_bin=af_codex_bin, gh_bot_path=DEFAULT_GH_BOT_PATH, dry_run=effective_dry_run, run_url=run_url, runner=runner)
+        outcome, info = _invoke_autofix_safe(repo=repo, pr_number=pr_number, pr_meta=pr_meta, pr_files=pf_list, head_sha=head_sha, trigger=trigger, failure_context=ctx or base_blocker, review_findings=review_findings, policy=policy, repo_root=repo_root, agy_bin=af_agy_bin, codex_bin=af_codex_bin, gh_bot_path=DEFAULT_GH_BOT_PATH, dry_run=effective_dry_run, run_url=run_url, runner=runner)
         if outcome == "pushed":
             _enter_in_progress(force=True)
             return 0, {"status": "autofix-pushed", "pr": pr_number, "head_sha": head_sha, **extra, **info}
@@ -1212,7 +1212,8 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
             return 0, {"status": "skipped", "pr": pr_number, "reason": info.get("reason", "superseded")}
         if outcome == "dry-run":
             return 0, {"status": "dry-run-autofix", "pr": pr_number, "head_sha": head_sha, **extra, **info}
-        return _pause(str(info.get("reason") or ("ci-failed" if trigger == "ci-failed" else "changes-requested")), [base_blocker, *(info.get("blockers") or [])], **extra)
+        extra_info = {k: v for k, v in info.items() if k in ("failure_fingerprint", "rounds_used", "max_rounds")}
+        return _pause(str(info.get("reason") or ("ci-failed" if trigger == "ci-failed" else "changes-requested")), [base_blocker, *(info.get("blockers") or [])], **extra_info, **extra)
 
     if wf_conclusion in CANCELLED_CONCLUSIONS:
         _clear_in_progress_on_exit()
@@ -1241,6 +1242,15 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
             return _run_autofix("ci-failed", base_blk, pf_list, log_txt)
         return _pause("ci-failed", [base_blk])
 
+    req_reviewers = _reviewer_logins(bot_login)
+    prior_p0_review = merge_gate.has_prior_changes_requested(pr_meta.get("reviews"), req_reviewers)
+    if not prior_p0_review and isinstance(pr_meta.get("comments"), list):
+        trusted_af = _pr_autofix.trusted_marker_authors(repo, bot_login=bot_login, coder_login=str(af_cfg.get("coder_login") or _pr_autofix.DEFAULT_CODER_BOT))
+        prior_p0_review = any(
+            r.get("trigger") == "p0-review"
+            for r in _pr_autofix.parse_autofix_rounds_from_comments(pr_meta["comments"], pr_number, trusted_authors=trusted_af)
+        )
+
     vs_cfg = am_cfg.get("fast_track_version_sync")
     fast_track_enabled = (
         am_cfg.get("fast_track_release_pr") is True
@@ -1248,12 +1258,13 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
         or (isinstance(vs_cfg, dict) and vs_cfg.get("enabled") is True)
     )
     ft_action, ft_reason = "", ""
-    if fast_track_enabled and (pf0 := _get_files()[0]) is not None:
+    if fast_track_enabled and not prior_p0_review and (pf0 := _get_files()[0]) is not None:
         ft_action, ft_reason = merge_gate.evaluate_fast_track(pf0, policy, reported_count=pr_meta.get("changedFiles"))
     fast_track = bool(ft_action)
 
     existing = find_existing_bot_review(pr_meta.get("reviews"), head_sha, bot_login=bot_login) if bool(rev_cfg.get("idempotent_by_head_sha", True)) else None
     review_state, review_action, submitted_body = existing, (ft_action if fast_track else ("reused" if existing else "skipped")), ""
+    validated_findings: list[dict[str, Any]] | None = None
     if not fast_track and not skip_review and existing is None:
         pr_author = str(((pr_meta.get("author") or {}).get("login")) or "").strip().lower()
         if pr_author in _reviewer_logins(bot_login):
@@ -1289,6 +1300,7 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
                 return _fail("reviewer-error", [f"{engine_label} output failed strict evidence/schema gate (fail-closed):", *val_errs])
         finally:
             _pr_autofix._safe_rmtree(snap_td, warn_only=True)
+        validated_findings = list(validated.get("blocking_findings") or [])
         body_md = render_review_markdown(validated, head_sha=head_sha, model=model, effort=effort, is_rereview=prior is not None and inc_avail, bot_login=bot_login)
         sub_ok, superseded, sub_err = submit_bot_review(pr_number, head_sha, validated["verdict"], body_md, role=reviewer_role, runner=runner)
         if superseded:
@@ -1304,15 +1316,22 @@ def run_autopilot(*, repo: str, policy: dict[str, Any], repo_root: Path = REPO_R
             if pf_list is None:
                 return _pause("changes-requested", [base_blk, pf_err], review_action=review_action)
             prior_body = next((e[4] for e in reversed(_bot_decisive_reviews(pr_meta.get("reviews"), bot_login)) if e[3] == head_sha and e[2] == "CHANGES_REQUESTED"), "")
-            return _run_autofix("p0-review", base_blk, pf_list, submitted_body or prior_body, review_action=review_action)
+            return _run_autofix("p0-review", base_blk, pf_list, submitted_body or prior_body, review_findings=validated_findings, review_action=review_action)
         return _pause("changes-requested", [base_blk], review_action=review_action)
+
+    if prior_p0_review and review_state != "APPROVED":
+        return _pause(
+            "merge-blocked",
+            [f"exact-head re-review approval from `{bot_login}` is required on `{head_sha[:12]}` after prior P0 `CHANGES_REQUESTED` before merge gate can pass."],
+            review_action=review_action,
+        )
 
     gate_data, gate_err = _fetch_merge_gate_with_retry(repo, pr_number, expected_review_head=head_sha if review_action == "submitted" else "", required_bot_login=bot_login, sleep_fn=sleep_fn)
     if gate_data is None:
         return _fail("merge-error", [f"Failed to fetch PR merge gate state: {gate_err}"])
     if (cur_head := str(gate_data.get("headRefOid") or "").strip()) != head_sha:
         return 0, {"status": "skipped", "pr": pr_number, "reason": f"superseded before merge: reviewed {head_sha[:12]}, current {cur_head[:12]}"}
-    gate_v = merge_gate.evaluate_merge_gate(gate_data, required_reviewers=_reviewer_logins(bot_login), require_review=not fast_track)
+    gate_v = merge_gate.evaluate_merge_gate(gate_data, required_reviewers=req_reviewers, require_review=(not fast_track) or prior_p0_review)
     guard_meta, gm_err = (gate_data, "") if merge_gate.has_guardrail_fields(gate_data) else merge_gate.fetch_pr_guardrail_meta(repo, pr_number)
     pr_files, pf_err = _get_files()
     if guard_meta is None or pr_files is None:
