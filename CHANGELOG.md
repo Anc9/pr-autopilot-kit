@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-24
+
+> **PR #1**（`feat(autofix)`）：收紧自动修复文件半径并补齐跨轮记忆与指纹熔断
+
+### Added（新增）
+- 为 `scripts/_pr_autofix.py` 落地触发器分级文件白名单（`p0-review` / `ci-failed`）与测试文件禁删保护，越界一律返回 `autofix-rejected`。（#1）
+- 新增 `autofix-round/1` 结构化跨轮元数据持久化评论、首检与推前二次 `base_sha + round` 幂等核对，以及第 2 轮起自动注入上轮 `base_sha..fix_sha` diff 摘要与未关闭 finding 的跨轮记忆机制。（#1）
+- 新增纯函数归一化失败指纹 `compute_failure_fingerprint`，连续两轮命中相同失败指纹直接熔断转人工（`autofix-circuit-breaker`）；同步在 `scripts/merge_gate.py` 与 `scripts/pr_auto_review.py` 封堵 P0 打回后绕过 exact-head 复审的路径，并补齐 6 项合同单测。（#1）
+
 ## [1.9.1] - 2026-12-22
 
 ### Fixed
@@ -115,39 +124,4 @@
 
 ### Fixed
 - `scripts/_pr_autofix.py` 在 `agy` 以 `rc=0` 退出时保留结构化诊断摘要（`status`、`num_turns`、`duration_seconds`、`conversation_id`、`denied_actions`、`response` 首尾摘录 700 字符及 `stderr` 尾部 200 字符；兼容非 JSON 与空输出），当触发 `auto-fix produced no file changes` 时输出到 `stderr` 并附加到暂停 `blockers`，避免静默吞掉无改动原因。
-- `scripts/_pr_autofix.py` 的 `_build_agy_cmd()` 支持可选 `--settings`，`run_agy_fix()` 注入会话级临时配置显式拒绝 `command(*)`（严格保留 `--mode accept-edits --sandbox`，不放宽权限），并同步收紧 prompt 约束明确禁止调用任何终端命令（含只读命令），避免 headless 模式下触发交互权限软拒绝而以 `rc=0` 空回复中止；在 `tests/test_autopilot_kit.py` 补充对应离线回归单测。
-
-## [1.2.2] - 2026-12-09
-
-### Changed
-- 将模板 `templates/.github/workflows/pr-autopilot.yml` 的 `concurrency` 下沉至 `jobs.autopilot`，`group` 改为按 PR 号 / 分支名隔离（保留 `cancel-in-progress: false` 与 `queue: max`），并在 `if` 中跳过 `cancelled` / `skipped` 的 `PR Check` 回调，支持多 Runner 场景下不同 PR 并行审阅与合入、同一 PR 严格串行不丢单。
-
-### Fixed
-- 为 `scripts/merge_gate.py` 的 `execute_squash_merge` 增加 GitHub 瞬时竞态错误 `base branch was modified` 的有限退避重试（默认最多 3 次，保留 `--match-head-commit`，真实冲突或 `head` 漂移立即失败），降低多 PR 并行同秒合入时误报 `needs-human` 的概率。
-
-## [1.2.1] - 2026-12-09
-
-### Fixed
-- Windows 下为 `scripts/` 全部 23 处 `subprocess.run` 调用统一透传 `STARTUPINFO(STARTF_USESHOWWINDOW, SW_HIDE)`（非 Windows 平台保持零额外参数），避免自托管 Runner 以无控制台方式托管时调用 `agy.exe` / `git` / `gh` / `openssl` 弹出黑色命令行窗口。
-
-## [1.2.0] - 2026-12-09
-
-### Fixed
-- 修复 3 处 P0 缺陷：`pr_auto_review.py` 升级告警统一透传 `reviewer_role` 避免 `@owner` 通知被静默过滤；`merge_gate.py` 改为先加载策略并校验仓库与审阅 Bot 登录名；`release_sync.py` 返回隔离工作树实跑 `checks_run` 并防御 `repo_root=None`。
-- 加固边界与准确度：审阅行号上界校验、UTF-8 换行边界截断 diff、提交审阅后 GraphQL 同步重试、超时兜底、`+` refspec 兼容 force-push 分支、`cleanup_merged_branches.py` 解耦 `--sync-local` 与分支删除开关，以及 `pr_status_card.py` 单 Job 兼容与 `external-golden-drift` / `blocked-by-label` 状态收口。
-
-### Changed
-- 合并 `gh pr view` 单次 GraphQL 查询（`GH_PR_FULL_FIELDS`）、提前拦截 `block_labels`、`_snapshot_tree` 改用 `os.scandir`、`git rev-parse --git-dir` 单次查询并剪枝 `__pycache__` 清理。
-- 原地精简四大核心脚本（`release_sync.py`、`pr_status_card.py`、`pr_auto_review.py`、`_pr_autofix.py`），净减约 4,560 行（移除 `--bare-cache`，保留原 CLI、安全门禁与隔离工作树原子发版契约）。
-- 补强策略模板 `protected_paths`、`README.md` 双模式接入指南与 `templates/.github/workflows/` 细节（含 `pr-autopilot.yml` `concurrency.queue: max`），并补充对应离线回归单测。
-
-## [1.1.0] - 2026-12-09
-
-### Features
-- 全面支持**仓外运行模式（方案 B）**：`scripts/pr_auto_review.py autopilot` 新增 `--repo-root` 参数并在仓外调用时自动推断目标仓库根路径；`scripts/release_sync.py` 支持通过 `AUTOPILOT_POLICY_PATH` / `policy_path` 从任意自定义策略路径读取 `release.verify_scripts`；`scripts/ci/auto_release_changelog.py` 默认策略改为 `.autopilot/policy.json` 并自动向 `release_sync.py` 透传绝对策略路径；`scripts/gh_bot.py` 在传入 `--repo` 时同时校验凭据与 `.pem` 私钥均位于目标仓库外部。
-
-## [1.0.0] - 2026-12-09
-
-### Features
-- 初始化 `pr-autopilot-kit` 通用无人值守 GitHub Actions PR 闭环套件，支持多 Bot GitHub App 身份隔离（`scripts/gh_bot.py`）、Fail-Closed 合并门禁（`scripts/merge_gate.py`）、受信任 `main` 只读 AI 审阅与有界 2 轮沙盒自动修复（`scripts/pr_auto_review.py` + `scripts/_pr_autofix.py`）、实时原地刷新 Mermaid 闭环状态卡（`scripts/ci/pr_status_card.py`）、原子 SemVer 自动发版归档（`scripts/release_sync.py` + `scripts/ci/auto_release_changelog.py`）与合入后本地 `ff-only-safe` 同步及分支清理（`scripts/sync_local.py` + `scripts/ci/cleanup_merged_branches.py`）。
-- 全面参数化仓库名、审阅/提交 Bot 身份、受保护路径、本地校验命令（`auto_fix.verify_command` / `release.verify_scripts`）与 `RUNNER_TEMP` 同盘克隆隔离，内置超时兜底通知与仓外基线漂移跳过修复保护。
+- `scripts/_pr_autofix.py` 的 `_build_agy_cmd()` 支持可选 `--settings`，`run_agy_fix()` 注入会话级临时配置显式拒绝 `command(*)`（严格保留 `--mode accept-edits --sandbox`，不放宽权限），并同步收紧 prompt 约束明确禁止调用任何终端命令（含只读命令），避免 headless 模式下触发�

@@ -4,7 +4,7 @@
 
 **面向多 Agent 协作的通用、Fail-Closed 无人值守 GitHub PR 闭环套件**
 
-当前版本：[VERSION](VERSION)（`1.9.1`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
+当前版本：[VERSION](VERSION)（`1.10.0`）｜ [变更日志](CHANGELOG.md) ｜ [协作手册](docs/gh-bot-workflow.md) ｜ [策略模板](config/policy.example.json)
 
 [![CI](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/Anc9/pr-autopilot-kit/actions/workflows/ci.yml)
 ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -172,61 +172,4 @@ python -X utf8 -B scripts/gh_bot.py pr-review --as reviewer --pr <PR号> --appro
 python -X utf8 -B scripts/gh_bot.py pr-view --pr <PR号>
 
 # 只读检查合入门禁
-python -X utf8 -B scripts/merge_gate.py --repo owner/repo --pr <PR号> --policy .autopilot/policy.json --json
-
-# 刷新 PR 闭环 Mermaid 状态卡
-python -X utf8 -B scripts/ci/pr_status_card.py update --stage pr-check --policy .autopilot/policy.json --pr <PR号>
-
-# 零写入预演 SemVer 发版计划（支持通过 AUTOPILOT_POLICY_PATH 指定自定义策略路径）
-python -X utf8 -B scripts/release_sync.py plan --repo-dir <repo> --pr <PR号> --title "feat(demo): 新增能力"
-
-# 本地主仓安全快进与已合入分支/worktree 清理（清理校验需提供 GITHUB_TOKEN；可先加 --dry-run）
-python -X utf8 -B scripts/sync_local.py --repo <repo> --json
-python -X utf8 -B scripts/ci/cleanup_merged_branches.py --policy .autopilot/policy.json --local-repo <repo> --dry-run
-```
-
-## 目录结构
-
-```text
-pr-autopilot-kit/
-├── .autopilot/policy.json                  # 本仓策略 SSOT（亦用于离线契约测试）
-├── .github/workflows/ci.yml                # 本仓自身离线测试 CI（ubuntu-latest, Python 3.12）
-├── config/
-│   ├── policy.example.json                 # 目标仓库接入策略模板（默认 dry_run=true）
-│   └── gh-apps.config.example.json         # 仓外多 Bot GitHub App 配置模板
-├── docs/gh-bot-workflow.md                 # 多 Agent PR 审阅协作与凭据隔离手册
-├── scripts/                                # 核心脚本引擎
-│   ├── gh_bot.py                           # GitHub App 短时令牌签发与分权 CLI（无 merge）
-│   ├── merge_gate.py                       # Fail-Closed 精确 SHA 合入门禁
-│   ├── pr_auto_review.py                   # 受信任 main 无人值守审阅与闭环协调器
-│   ├── _pr_autofix.py                      # 有界沙盒自动修复（同盘克隆 + 多级降级 + 自纠 + 防重放标记）
-│   ├── pr_watch_check.py                   # 会话内只读被动 PR 监听探针（仅在终态提醒，避免与 Runner 抢修）
-│   ├── release_sync.py                     # 确定性 SemVer 归档与 3 文件白名单原子发版
-│   ├── sync_local.py                       # 本地主仓 ff-only-safe 无损快进工具
-│   └── ci/
-│       ├── pr_status_card.py               # 单评论原地刷新 Mermaid 状态卡
-│       ├── auto_release_changelog.py       # GitHub Actions 自动发版包装器
-│       └── cleanup_merged_branches.py      # 远端/本地已合入分支与干净 worktree 清理
-├── templates/.github/workflows/            # 目标仓库开箱即用的 3 套 Workflow 模板
-│   ├── pr-check.yml
-│   ├── pr-autopilot.yml
-│   └── release-sync.yml
-├── tests/
-│   ├── run_tests.py                        # 一键自检（UTF-8/LF + JSON + 脱敏扫描 + 单测）
-│   └── test_autopilot_kit.py               # 覆盖全部核心脚本的离线单测套件
-├── VERSION                                 # 当前 SemVer 主版本号
-└── CHANGELOG.md                            # 变更日志
-```
-
-## 本地自检与开发约定
-
-```bash
-python -X utf8 -B tests/run_tests.py
-```
-
-- **编码与换行**：全部 `.py`、`.md`、`.json`、`.yml` 文件及 `VERSION` 强制 **UTF-8 无 BOM + 纯 LF（`\n`）**。
-- **README 版本徽标约定**：`scripts/release_sync.py` 会校验 `README.md` **前 10 行内**精确命中 1 次 `[VERSION](VERSION)...\`X.Y.Z\``，发版时仅替换该单行。
-- **脱敏门禁**：`tests/run_tests.py` 自动扫描私钥头、GitHub Token 模式、本机绝对路径与内网 IP；向公开仓库提交前严禁混入私有业务名或工作站路径。
-- **Windows 自托管 Runner**：优先通过 `RUNNER_TEMP` 保证隔离克隆与工作区同盘（NTFS 硬链接）；PowerShell 5.1 传中文提交说明/正文时务必使用 UTF-8 无 BOM `--message-file` / `--body-file`。
-
-> **延伸阅读**：[多 Agent 协作与凭据隔离手册](docs/gh-bot-workflow.md) · [变更日志](CHANGELOG.md) · [策略配置模板](config/policy.example.json) · [GitHub App 配置模板](config/gh-apps.config.example.json)
+python -X utf8 -B scripts/merge_gate.py --repo owner/repo --pr <PR号> --policy .autop
