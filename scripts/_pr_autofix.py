@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import hashlib
 import re
 import shutil
 import stat
@@ -31,6 +32,9 @@ DEFAULT_GIT_CLONE_TIMEOUT_SEC = 240
 DEFAULT_GIT_CHECKOUT_TIMEOUT_SEC = 180
 DEFAULT_GIT_PUSH_TIMEOUT_SEC = 120
 DEFAULT_MAX_LOG_BYTES = 24000
+DEFAULT_PRIOR_DIFF_MAX_BYTES = 12000
+MAX_CI_LOG_EXTRA_FILES = 3
+AUTOFIX_ROUND_SCHEMA = "autofix-round/1"
 VALID_AUTOFIX_TRIGGERS: frozenset[str] = frozenset({"p0-review", "ci-failed"})
 SUPPORTED_AUTOFIX_ENGINES: tuple[str, ...] = ("agy", "codex")
 DEFAULT_AGY_FALLBACK_MODELS: tuple[str, ...] = ("gemini-4-carbon-medium", "gemini-helium-medium")
@@ -44,8 +48,44 @@ _AUTOFIX_AGY_DENY_RULES: tuple[str, ...] = (
 _AGY_EFFORT_SUFFIXES: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
 _LF_STRICT_EXTS: frozenset[str] = frozenset({".py", ".md", ".json", ".yml", ".yaml"})
 _PRUNE_DIRS: frozenset[str] = frozenset({".git", ".venv", "venv", "node_modules"})
+_COMPANION_TEST_DIRS: frozenset[str] = frozenset({"tests", "devtools/tests"})
+_GENERIC_STEMS: frozenset[str] = frozenset({
+    "init", "main", "cli", "utils", "helpers", "common", "base",
+    "types", "models", "config", "index", "facade", "registry", "runtime", "app", "api",
+})
+_GENERIC_CONTAINERS: frozenset[str] = frozenset({
+    "", ".", "src", "app", "lib", "pkg", "core", "scripts",
+    "tools", "devtools", "domains", "workflows", "platforms", "tests",
+})
+_SHA_40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_SHA_SHORT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _AUTOFIX_MARKER_RE = re.compile(r"<!--\s*pr-autopilot-autofix:pr=(\d+):round=(\d+):base_sha=([0-9a-fA-F]{40}):trigger=([a-zA-Z0-9._-]+)\s*-->")
+_AUTOFIX_META_RE = re.compile(r"<!--\s*pr-autopilot-autofix-meta:(\{.*?\})\s*-->", re.DOTALL)
+_LEGACY_FIX_SHA_RE = re.compile(r"修复\s*SHA\*\*[：:]\s*`([0-9a-fA-F]{7,40})`")
+_REVIEW_FINDING_MD_RE = re.compile(
+    r"^\s*\d+\.\s+\*\*\[([A-Za-z0-9_-]+)\]\[([A-Za-z0-9_.-]+)\]\s+(.+?)\*\*\s+[—–-]+\s+`([^`:\r\n]+):(\d+)`",
+    re.MULTILINE,
+)
+_FALLBACK_P0_PATH_RE = re.compile(r"`([A-Za-z0-9_./\\-]+):(\d+)`")
+_QUOTED_FILE_RE = re.compile(r'File\s+"([^"\r\n]+)"')
+_GENERIC_QUOTED_PATH_RE = re.compile(r"""["']([^"'\r\n]*[./\\][^"'\r\n]*)["']""")
+_BACKTICK_TOKEN_RE = re.compile(r"`([^`\r\n]+)`")
+_LOG_PATH_TOKEN_RE = re.compile(r"""(?:[A-Za-z]:/+|/+|\./+)?[^\s"'`:;,()\[\]{}<>|*?]+""")
+_RUNNER_WS_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:)?/+(?:home/runner/work|__w|[^/\s]+/_work)/[^/\s]+/[^/\s]+/", re.IGNORECASE)
+_TRAILING_LINE_COL_RE = re.compile(r"(?::\d+)+$")
+_EXIT_CODE_RE = re.compile(
+    r"(?:process completed with exit code|exited with code|\b(?:rc|returncode|exit_code|exit)\s*=)\s*(-?\d+)",
+    re.IGNORECASE,
+)
+_UNITTEST_FAIL_RE = re.compile(r"^(?:FAIL|ERROR):\s+([A-Za-z0-9_.-]+)", re.MULTILINE)
+_PYTEST_FAIL_RE = re.compile(r"^FAILED\s+([^\s:]+(?:::[^\s]+)+)", re.MULTILINE)
+_SUITE_FAIL_RE = re.compile(r"\[FAIL\]\s+suite=([A-Za-z0-9_.-]+)|dev_check\s*\(([^)]+)\):\s*FAIL", re.IGNORECASE)
+_GHA_STEP_LINE_RE = re.compile(r"^[^\t\r\n]+\t([^\t\r\n]+)\t\d{4}-\d{2}-\d{2}T[^\r\n]*(?:FAIL|ERROR|Traceback|Exception|exit code)", re.IGNORECASE | re.MULTILINE)
+_GUARD_CODE_RE = re.compile(r"\[((?:GUARD|LINT)-[A-Za-z0-9_.-]+|BOM|CRLF|UTF8|JSON|SECRET(?:-FILE)?|LEAK)\]")
+_PY_EXC_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]*(?:Error|Exception|Expired))\b")
+_VOLATILE_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b")
+_VOLATILE_HEX_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
 _L1_STEP_FAIL_RE = re.compile(r"\|\s*`([A-Za-z0-9_.-]+)`\s*\|\s*\*\*FAIL\*\*\s*\|")
 _NON_DRIFT_ERROR_RE = re.compile(r"\[FAIL\]\s+suite=|Traceback \(most recent call last\):|dev_check\s*\([^)]*\):\s*FAIL|FAILED\s*\(", re.IGNORECASE)
 _QUOTA_ERROR_RE = re.compile(r"\b429\b|resource_exhausted|quota\s+exceeded|rate[_\s-]?limit|too\s+many\s+requests", re.IGNORECASE)
@@ -171,6 +211,32 @@ def autofix_marker(pr_number: int, round_num: int, base_sha: str, trigger: str) 
     return f"<!-- pr-autopilot-autofix:pr={int(pr_number)}:round={int(round_num)}:base_sha={base_sha.lower()}:trigger={safe_trig} -->"
 
 
+def build_round_metadata(*, pr_number: int, round_num: int, base_sha: str, fix_sha: str, trigger: str, finding_ids: Sequence[str] = (), changed_files: Sequence[str] = (), verify_command: str = "", verify_result: str = "", failure_fingerprint: str = "", supersedes: str | None = None) -> dict[str, Any]:
+    norm_files = sorted({nc for raw in changed_files for nc, err in (merge_gate._normalize_repo_rel_path(raw),) if not err and nc})
+    norm_fids = [str(f).strip()[:200] for f in finding_ids if str(f).strip()][:20]
+    fsha = str(fix_sha or "").strip().lower()
+    sup = str(supersedes or "").strip().lower()
+    return {
+        "schema": AUTOFIX_ROUND_SCHEMA,
+        "pr": int(pr_number),
+        "round": int(round_num),
+        "base_sha": str(base_sha or "").strip().lower(),
+        "fix_sha": fsha if _SHA_SHORT_RE.fullmatch(fsha) else "",
+        "trigger": re.sub(r"[^a-zA-Z0-9._-]", "_", str(trigger or "").strip() or "unknown"),
+        "finding_ids": norm_fids,
+        "changed_files": norm_files,
+        "verify_command": str(verify_command or "").strip()[:200],
+        "verify_result": str(verify_result or "").strip()[:120],
+        "failure_fingerprint": str(failure_fingerprint or "").strip()[:320],
+        "supersedes": sup if _SHA_SHORT_RE.fullmatch(sup) else None,
+    }
+
+
+def autofix_round_meta_marker(meta: dict[str, Any]) -> str:
+    encoded = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e")
+    return f"<!-- pr-autopilot-autofix-meta:{encoded} -->"
+
+
 def trusted_marker_authors(repo: str, *, bot_login: str = DEFAULT_REVIEWER_BOT, coder_login: str = DEFAULT_CODER_BOT) -> frozenset[str]:
     names: set[str] = {"github-actions", "github-actions[bot]"}
     if "/" in repo and (owner := repo.split("/", 1)[0].strip().lower()):
@@ -181,30 +247,259 @@ def trusted_marker_authors(repo: str, *, bot_login: str = DEFAULT_REVIEWER_BOT, 
     return frozenset(names)
 
 
-def parse_autofix_markers_from_comments(comments: Sequence[dict[str, Any]], pr_number: int, *, trusted_authors: frozenset[str]) -> tuple[int, set[str]]:
-    seen_shas: set[str] = set()
-    max_round = 0
-    for item in comments:
+def parse_autofix_rounds_from_comments(comments: Sequence[dict[str, Any]], pr_number: int, *, trusted_authors: frozenset[str]) -> list[dict[str, Any]]:
+    records: list[tuple[int, int, dict[str, Any]]] = []
+    for c_idx, item in enumerate(comments):
         if not isinstance(item, dict):
             continue
         login = str(((item.get("user") or item.get("author") or {}).get("login")) or "").strip().lower()
         if login not in trusted_authors:
             continue
-        for m in _AUTOFIX_MARKER_RE.finditer(str(item.get("body") or "")):
-            if int(m.group(1)) == int(pr_number):
-                max_round = max(max_round, int(m.group(2)))
-                seen_shas.add(m.group(3).lower())
+        body = str(item.get("body") or "")
+        comment_pairs: set[tuple[int, str]] = set()
+        for mm in _AUTOFIX_META_RE.finditer(body):
+            try:
+                obj = json.loads(mm.group(1))
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(obj, dict) or obj.get("pr") != int(pr_number):
+                continue
+            rnum = obj.get("round")
+            bsha = str(obj.get("base_sha") or "").strip().lower()
+            if not (isinstance(rnum, int) and not isinstance(rnum, bool) and rnum >= 1 and _SHA_40_RE.fullmatch(bsha)):
+                continue
+            rec = build_round_metadata(
+                pr_number=int(pr_number),
+                round_num=rnum,
+                base_sha=bsha,
+                fix_sha=str(obj.get("fix_sha") or ""),
+                trigger=str(obj.get("trigger") or "unknown"),
+                finding_ids=obj.get("finding_ids") if isinstance(obj.get("finding_ids"), list) else (),
+                changed_files=obj.get("changed_files") if isinstance(obj.get("changed_files"), list) else (),
+                verify_command=str(obj.get("verify_command") or ""),
+                verify_result=str(obj.get("verify_result") or ""),
+                failure_fingerprint=str(obj.get("failure_fingerprint") or ""),
+                supersedes=obj.get("supersedes") if isinstance(obj.get("supersedes"), str) else None,
+            )
+            comment_pairs.add((rnum, bsha))
+            records.append((rnum, c_idx, rec))
+        legacy_fix_m = _LEGACY_FIX_SHA_RE.search(body)
+        legacy_fix_sha = legacy_fix_m.group(1).lower() if legacy_fix_m else ""
+        for lm in _AUTOFIX_MARKER_RE.finditer(body):
+            if int(lm.group(1)) != int(pr_number):
+                continue
+            rnum, bsha = int(lm.group(2)), lm.group(3).lower()
+            if rnum < 1 or (rnum, bsha) in comment_pairs:
+                continue
+            comment_pairs.add((rnum, bsha))
+            records.append((
+                rnum,
+                c_idx,
+                build_round_metadata(
+                    pr_number=int(pr_number),
+                    round_num=rnum,
+                    base_sha=bsha,
+                    fix_sha=legacy_fix_sha,
+                    trigger=lm.group(4),
+                    verify_result="unknown",
+                ),
+            ))
+    records.sort(key=lambda entry: (entry[0], entry[1]))
+    return [entry[2] for entry in records]
+
+
+def parse_autofix_markers_from_comments(comments: Sequence[dict[str, Any]], pr_number: int, *, trusted_authors: frozenset[str]) -> tuple[int, set[str]]:
+    records = parse_autofix_rounds_from_comments(comments, pr_number, trusted_authors=trusted_authors)
+    seen_shas = {r["base_sha"] for r in records}
+    max_round = max((int(r["round"]) for r in records), default=0)
     return max(len(seen_shas), max_round), seen_shas
 
 
-def count_autofix_rounds(repo: str, pr_number: int, *, trusted_authors: frozenset[str], runner: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[int | None, set[str], str]:
-    proc = runner(["gh", "api", "--paginate", f"repos/{repo}/issues/{pr_number}/comments?per_page=100"], timeout=30)
+def fetch_autofix_round_history(repo: str, pr_number: int, *, trusted_authors: frozenset[str], runner: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[int | None, set[str], list[dict[str, Any]], str]:
+    proc, run_err = _run_cmd_safe(runner, ["gh", "api", "--paginate", f"repos/{repo}/issues/{pr_number}/comments?per_page=100"], label="gh api PR comments", timeout=30)
+    if run_err or proc is None:
+        return None, set(), [], f"failed to query PR comments for auto-fix round count: {run_err}"
     if proc.returncode != 0:
-        return None, set(), f"failed to query PR comments for auto-fix round count: {(proc.stderr or proc.stdout or '').strip()[-300:]}"
+        return None, set(), [], f"failed to query PR comments for auto-fix round count: {(proc.stderr or proc.stdout or '').strip()[-300:]}"
     items, err = merge_gate._parse_paginated_json_arrays(proc.stdout)
     if err or items is None:
-        return None, set(), f"invalid PR comments JSON for auto-fix round count: {err}"
-    return (*parse_autofix_markers_from_comments(items, pr_number, trusted_authors=trusted_authors), "")
+        return None, set(), [], f"invalid PR comments JSON for auto-fix round count: {err}"
+    records = parse_autofix_rounds_from_comments(items, pr_number, trusted_authors=trusted_authors)
+    seen_shas = {r["base_sha"] for r in records}
+    max_round = max((int(r["round"]) for r in records), default=0)
+    return max(len(seen_shas), max_round), seen_shas, records, ""
+
+
+def count_autofix_rounds(repo: str, pr_number: int, *, trusted_authors: frozenset[str], runner: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[int | None, set[str], str]:
+    used, seen_shas, _, err = fetch_autofix_round_history(repo, pr_number, trusted_authors=trusted_authors, runner=runner)
+    return used, seen_shas, err
+
+
+def _norm_fp_slug(text: Any, limit: int = 64) -> str:
+    cleaned = _VOLATILE_HEX_RE.sub("<hex>", _VOLATILE_TS_RE.sub("<ts>", _ANSI_RE.sub("", str(text or ""))))
+    cleaned = re.sub(r"\bline\s+\d+\b", "line", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().lower()
+    return cleaned[:limit]
+
+
+def _fallback_log_sig(text: str) -> str:
+    scrubbed = _VOLATILE_HEX_RE.sub("<hex>", _VOLATILE_TS_RE.sub("<ts>", _ANSI_RE.sub("", str(text or ""))))
+    scrubbed = re.sub(r"(?::\d+)+", ":<line>", scrubbed)
+    scrubbed = re.sub(r"\bline\s+\d+\b", "line", scrubbed, flags=re.IGNORECASE)
+    scrubbed = re.sub(r"\brun[s/ #_-]*\d+\b", "run", scrubbed, flags=re.IGNORECASE)
+    scrubbed = re.sub(r"\b\d+(?:\.\d+)?s\b", "<dur>", scrubbed)
+    scrubbed = re.sub(r"\s+", " ", scrubbed).strip().lower()
+    return hashlib.sha256(scrubbed.encode("utf-8", errors="replace")).hexdigest()[:12]
+
+
+def parse_p0_findings_from_review(failure_context: str, *, review_findings: Sequence[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Extract normalized P0 findings (`severity`, `category`, `path`, `line`, `title`, `finding_id`, `match_key`)."""
+    parsed: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _record(sev_raw: Any, cat_raw: Any, path_raw: Any, line_raw: Any, title_raw: Any) -> None:
+        norm_p, err = merge_gate._normalize_repo_rel_path(path_raw)
+        if err or not norm_p:
+            return
+        sev = str(sev_raw or "P0").strip().upper() or "P0"
+        cat = re.sub(r"[^A-Za-z0-9_.-]", "_", str(cat_raw or "blocking").strip()) or "blocking"
+        try:
+            line_no = max(0, int(line_raw))
+        except (TypeError, ValueError):
+            line_no = 0
+        title = re.sub(r"\s+", " ", str(title_raw or "").strip())[:160]
+        fid = f"{sev}:{cat}:{norm_p}:{line_no}" if line_no > 0 else f"{sev}:{cat}:{norm_p}"
+        if fid in seen_ids:
+            return
+        seen_ids.add(fid)
+        parsed.append({
+            "severity": sev,
+            "category": cat,
+            "path": norm_p,
+            "line": line_no,
+            "title": title,
+            "finding_id": fid,
+            "match_key": f"{sev}:{cat}:{norm_p}",
+        })
+
+    if isinstance(review_findings, Sequence) and not isinstance(review_findings, (str, bytes)):
+        for item in review_findings:
+            if isinstance(item, dict):
+                _record(item.get("severity"), item.get("category"), item.get("path"), item.get("line"), item.get("title"))
+    if not parsed:
+        cleaned = _ANSI_RE.sub("", str(failure_context or ""))
+        for m in _REVIEW_FINDING_MD_RE.finditer(cleaned):
+            _record(m.group(1), m.group(2), m.group(4), m.group(5), m.group(3))
+        if not parsed:
+            for line in cleaned.splitlines():
+                if "p0" not in line.lower():
+                    continue
+                for fm in _FALLBACK_P0_PATH_RE.finditer(line):
+                    _record("P0", "review", fm.group(1), fm.group(2), line)
+    return parsed
+
+
+def _iter_raw_log_path_tokens(slash_log: str) -> list[str]:
+    out: list[str] = []
+    for rx in (_QUOTED_FILE_RE, _BACKTICK_TOKEN_RE, _GENERIC_QUOTED_PATH_RE):
+        for m in rx.finditer(slash_log):
+            tok = _TRAILING_LINE_COL_RE.sub("", m.group(1).strip())
+            if tok and len(tok) <= 300:
+                out.append(tok)
+    for m in _LOG_PATH_TOKEN_RE.finditer(slash_log):
+        tok = _TRAILING_LINE_COL_RE.sub("", m.group(0).strip().rstrip("."))
+        if tok:
+            out.append(tok)
+    return out
+
+
+def _extract_fingerprint_file_hints(cleaned_log: str) -> list[str]:
+    slash_log = cleaned_log.replace("\\", "/")
+    hints: set[str] = set()
+    for raw_tok in _iter_raw_log_path_tokens(slash_log):
+        cand = _RUNNER_WS_PREFIX_RE.sub("", raw_tok).strip()
+        if cand.startswith(("a/", "b/")):
+            cand = cand[2:]
+        if cand.startswith("./"):
+            cand = cand[2:]
+        if cand.startswith("/") or (len(cand) >= 2 and cand[1] == ":"):
+            continue
+        norm, err = merge_gate._normalize_repo_rel_path(cand)
+        if err or not norm or norm.startswith(".git"):
+            continue
+        ext = PurePosixPath(norm).suffix.lower()
+        if ext in {".py", ".json", ".md", ".yml", ".yaml", ".toml", ".cfg", ".ini", ".sh", ".ps1", ".c", ".h", ".cpp", ".hpp", ".ts", ".js"} or norm in {"VERSION", "CHANGELOG.md", "README.md", "Makefile"}:
+            hints.add(norm)
+    return sorted(hints)[:8]
+
+
+def _extract_ci_signal_parts(failure_context: str) -> tuple[list[str], str, list[str], list[str]]:
+    cleaned = _ANSI_RE.sub("", str(failure_context or ""))
+    steps = sorted(set(_L1_STEP_FAIL_RE.findall(cleaned)))
+    if not steps:
+        suite_hits = [a or b for a, b in _SUITE_FAIL_RE.findall(cleaned) if (a or b).strip()]
+        steps = sorted({s.strip() for s in suite_hits})
+    if not steps:
+        test_hits = [*_UNITTEST_FAIL_RE.findall(cleaned), *_PYTEST_FAIL_RE.findall(cleaned)]
+        steps = sorted({t.strip() for t in test_hits if t.strip()})
+    if not steps:
+        gha_steps = [s.strip() for s in _GHA_STEP_LINE_RE.findall(cleaned) if s.strip()]
+        steps = sorted(set(gha_steps))
+    if not steps:
+        steps = ["ci-check"]
+
+    raw_rcs = [m.group(1) for m in _EXIT_CODE_RE.finditer(cleaned)]
+    nonzero_rcs = [c for c in raw_rcs if c != "0"]
+    rc = nonzero_rcs[-1] if nonzero_rcs else (raw_rcs[-1] if raw_rcs else "1")
+
+    err_codes = sorted({*(_GUARD_CODE_RE.findall(cleaned)), *(_PY_EXC_RE.findall(cleaned))})[:6]
+    files = _extract_fingerprint_file_hints(cleaned)
+    return steps[:5], rc, err_codes, files
+
+
+def compute_failure_fingerprint(trigger: str, failure_context: str, *, review_findings: Sequence[dict[str, Any]] | None = None) -> str:
+    """Compute normalized `failure_fingerprint` (trigger + failed step + exit code + error code / finding-file set)."""
+    trig = str(trigger or "unknown").strip().lower()
+    if trig == "p0-review":
+        findings = parse_p0_findings_from_review(failure_context, review_findings=review_findings)
+        if findings:
+            sigs = sorted({f"{f['severity']}:{f['category']}:{f['path']}:{_norm_fp_slug(f['title'])}" for f in findings})
+            joined = ",".join(sigs)
+            if len(joined) > 220:
+                joined = f"{joined[:180]}#{hashlib.sha256(joined.encode('utf-8')).hexdigest()[:12]}"
+            return f"p0-review|step=ai-review|rc=1|findings={joined}"
+        return f"p0-review|step=ai-review|rc=1|sig={_fallback_log_sig(failure_context)}"
+
+    steps, rc, err_codes, files = _extract_ci_signal_parts(failure_context)
+    base = f"{trig}|step={','.join(steps)}|rc={rc}|err={','.join(err_codes) or 'none'}|files={','.join(files) or 'none'}"
+    if steps == ["ci-check"] and not err_codes and not files:
+        base = f"{base}|sig={_fallback_log_sig(failure_context)}"
+    if len(base) > 280:
+        base = f"{base[:240]}#{hashlib.sha256(base.encode('utf-8')).hexdigest()[:12]}"
+    return base
+
+
+def extract_round_finding_ids(trigger: str, failure_context: str, *, review_findings: Sequence[dict[str, Any]] | None = None) -> list[str]:
+    trig = str(trigger or "").strip().lower()
+    if trig == "p0-review":
+        return [f["finding_id"] for f in parse_p0_findings_from_review(failure_context, review_findings=review_findings)][:20]
+    steps, _, err_codes, files = _extract_ci_signal_parts(failure_context)
+    ids: list[str] = [*(f"step:{s}" for s in steps if s != "ci-check"), *(f"err:{e}" for e in err_codes), *(f"file:{p}" for p in files)]
+    return ids[:20] or [f"ci:{_fallback_log_sig(failure_context)}"]
+
+
+def compute_unclosed_findings(prior_finding_ids: Sequence[str], current_finding_ids: Sequence[str]) -> list[str]:
+    prior_exact = {str(x).strip() for x in prior_finding_ids if str(x).strip()}
+    prior_keys = {":".join(p.split(":")[:3]) for p in prior_exact if p.count(":") >= 2}
+    unclosed: list[str] = []
+    for cur in current_finding_ids:
+        c = str(cur).strip()
+        if not c:
+            continue
+        ckey = ":".join(c.split(":")[:3]) if c.count(":") >= 2 else ""
+        if c in prior_exact or (ckey and ckey in prior_keys):
+            unclosed.append(c)
+    return unclosed
 
 
 def fetch_failed_run_log(repo: str, run_id: int | str, *, max_bytes: int = DEFAULT_MAX_LOG_BYTES, runner: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[str, str]:
@@ -295,8 +590,236 @@ def _has_workspace_changes(fix_dir: Path, runner: Callable[..., subprocess.Compl
     return proc.returncode == 0 and bool(parse_porcelain_z_paths(proc.stdout or ""))
 
 
-def inspect_fix_workspace(fix_dir: Path, protected_paths: Sequence[str], *, allow_protected_paths: bool = False, runner: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[list[str], list[str]]:
-    """Validate candidate auto-fix changes inside `fix_dir` (fail-closed)."""
+def _list_head_tracked_files(fix_dir: Path, *, runner: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[set[str], str]:
+    proc, err = _run_cmd_safe(runner, ["git", "-c", "core.quotepath=false", "-C", str(fix_dir), "ls-tree", "-r", "--name-only", "-z", "HEAD"], label="git ls-tree HEAD", timeout=30)
+    if err or proc is None:
+        return set(), err or "git ls-tree HEAD failed"
+    if proc.returncode != 0:
+        return set(), f"git ls-tree HEAD failed: {(proc.stderr or proc.stdout or '').strip()[-200:]}"
+    tracked: set[str] = set()
+    for raw in (proc.stdout or "").split("\x00"):
+        if not raw:
+            continue
+        norm, nerr = merge_gate._normalize_repo_rel_path(raw)
+        if not nerr and norm:
+            tracked.add(norm)
+    return tracked, ""
+
+
+def is_companion_test_path(rel_path: str) -> bool:
+    """Return True iff `rel_path` normalizes to `tests/test_*.py` or `devtools/tests/test_*.py`."""
+    norm, err = merge_gate._normalize_repo_rel_path(rel_path)
+    if err or not norm:
+        return False
+    p = PurePosixPath(norm)
+    if p.parent.as_posix() not in _COMPANION_TEST_DIRS:
+        return False
+    return bool(re.fullmatch(r"test_[A-Za-z0-9_.-]+\.py", p.name)) and len(p.stem) > len("test_")
+
+
+def _matches_companion_test_stem(test_norm: str, anchor_files: Sequence[str] | set[str]) -> bool:
+    tbody = PurePosixPath(test_norm).stem.lower()[len("test_"):]
+    if not tbody:
+        return False
+    wrapped_tbody = f"_{tbody}_"
+    for raw_anchor in anchor_files:
+        norm_a, err = merge_gate._normalize_repo_rel_path(raw_anchor)
+        if err or not norm_a:
+            continue
+        if norm_a == test_norm:
+            return True
+        ap = PurePosixPath(norm_a)
+        raw_stem = ap.stem.lower()
+        stem = raw_stem.lstrip("_")
+        if stem.startswith("test_") and len(stem) > 5:
+            stem = stem[5:]
+        parent_seg = ap.parent.name.lstrip("_").lower()
+        if stem and stem not in _GENERIC_STEMS and len(stem) >= 2 and f"_{stem}_" in wrapped_tbody:
+            return True
+        if stem and tbody == stem:
+            return True
+        if parent_seg and stem and f"_{parent_seg}_{stem}_" in wrapped_tbody:
+            return True
+        if parent_seg and parent_seg not in _GENERIC_CONTAINERS and len(parent_seg) >= 3 and f"_{parent_seg}_" in wrapped_tbody:
+            return True
+    return False
+
+
+def is_deterministic_companion_test(
+    rel_path: str,
+    anchor_files: Sequence[str] | set[str],
+    *,
+    fix_dir: Path,
+    protected_paths: Sequence[str],
+    allow_protected_paths: bool = False,
+    head_files: set[str] | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> bool:
+    norm, err = merge_gate._normalize_repo_rel_path(rel_path)
+    if err or not is_companion_test_path(norm) or not anchor_files:
+        return False
+    if not allow_protected_paths and merge_gate.matches_protected_path(norm, protected_paths) is not None:
+        return False
+    if not (fix_dir / norm).is_file():
+        return False
+    if _matches_companion_test_stem(norm, anchor_files):
+        return True
+    if runner is None or (head_files is not None and norm not in head_files):
+        return False
+    proc, perr = _run_cmd_safe(runner, ["git", "-C", str(fix_dir), "show", f"HEAD:{norm}"], label=f"git show HEAD:{norm}", timeout=15)
+    if perr or proc is None or proc.returncode != 0 or not proc.stdout:
+        return False
+    head_text = proc.stdout
+    for raw_anchor in anchor_files:
+        norm_a, aerr = merge_gate._normalize_repo_rel_path(raw_anchor)
+        if aerr or not norm_a:
+            continue
+        if norm_a in head_text:
+            return True
+        ap = PurePosixPath(norm_a)
+        if norm_a.endswith(".py") and "/" in norm_a:
+            dotted = norm_a[:-3].replace("/", ".")
+            if dotted in head_text:
+                return True
+        raw_stem = ap.stem
+        clean_stem = raw_stem.lstrip("_").lower()
+        if len(clean_stem) >= 4 and clean_stem not in _GENERIC_STEMS and re.search(rf"\b{re.escape(raw_stem)}\b", head_text):
+            return True
+    return False
+
+
+def extract_ci_log_repo_files(
+    failure_context: str,
+    head_files: set[str],
+    protected_paths: Sequence[str],
+    *,
+    allow_protected_paths: bool = False,
+    fix_dir: Path | None = None,
+    repo_name: str = "",
+) -> set[str]:
+    """Extract normalized, non-protected, `HEAD`-verified in-repo files explicitly cited in CI failure logs."""
+    if not failure_context or not head_files:
+        return set()
+    allowed_head: dict[str, str] = {}
+    by_basename: dict[str, list[str]] = {}
+    for hf in head_files:
+        if not allow_protected_paths and merge_gate.matches_protected_path(hf, protected_paths) is not None:
+            continue
+        allowed_head[hf.lower()] = hf
+        bname = PurePosixPath(hf).name.lower()
+        by_basename.setdefault(bname, []).append(hf)
+    for cands in by_basename.values():
+        cands.sort(key=len, reverse=True)
+
+    known_roots: set[str] = set()
+    if fix_dir is not None:
+        known_roots.add(fix_dir.name.lower())
+        for resolved in (fix_dir,):
+            try:
+                known_roots.add(resolved.resolve().as_posix().rstrip("/").lower())
+            except OSError:
+                pass
+    if repo_name:
+        slug_tail = repo_name.strip().rstrip("/").split("/")[-1].lower()
+        if slug_tail:
+            known_roots.add(slug_tail)
+
+    cleaned = _ANSI_RE.sub("", failure_context).replace("\\", "/")
+    matched: set[str] = set()
+    for raw_tok in _iter_raw_log_path_tokens(cleaned):
+        collapsed = re.sub(r"/+", "/", raw_tok).rstrip("/")
+        if not collapsed:
+            continue
+        is_abs = collapsed.startswith("/") or (len(collapsed) >= 3 and collapsed[1] == ":" and collapsed[2] == "/")
+        if not is_abs:
+            rel_cand = collapsed[2:] if collapsed.startswith("./") else collapsed
+            norm, err = merge_gate._normalize_repo_rel_path(rel_cand)
+            if not err and norm.lower() in allowed_head:
+                matched.add(allowed_head[norm.lower()])
+                continue
+            if rel_cand.startswith(("a/", "b/")):
+                norm2, err2 = merge_gate._normalize_repo_rel_path(rel_cand[2:])
+                if not err2 and norm2.lower() in allowed_head:
+                    matched.add(allowed_head[norm2.lower()])
+            continue
+
+        stripped_runner = _RUNNER_WS_PREFIX_RE.sub("", collapsed)
+        if stripped_runner != collapsed:
+            norm_r, err_r = merge_gate._normalize_repo_rel_path(stripped_runner)
+            if not err_r and norm_r.lower() in allowed_head:
+                matched.add(allowed_head[norm_r.lower()])
+                continue
+
+        tok_low = collapsed.lower()
+        bname = tok_low.rsplit("/", 1)[-1]
+        for cand in by_basename.get(bname, ()):
+            cand_low = cand.lower()
+            suffix = "/" + cand_low
+            if not tok_low.endswith(suffix):
+                continue
+            if "/" in cand:
+                matched.add(cand)
+                break
+            prefix = tok_low[: -len(suffix)]
+            parent_dir = prefix.rsplit("/", 1)[-1] if "/" in prefix else prefix
+            if prefix in known_roots or (parent_dir and parent_dir in known_roots):
+                matched.add(cand)
+                break
+    return matched
+
+
+def compute_prior_round_diff(
+    fix_dir: Path,
+    base_sha: str,
+    fix_sha: str,
+    *,
+    head_sha: str = "",
+    max_bytes: int = DEFAULT_PRIOR_DIFF_MAX_BYTES,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> str:
+    bsha = str(base_sha or "").strip().lower()
+    fsha = str(fix_sha or head_sha or "").strip().lower()
+    if not (_SHA_SHORT_RE.fullmatch(bsha) and _SHA_SHORT_RE.fullmatch(fsha)) or bsha == fsha:
+        return ""
+    proc, err = _run_cmd_safe(
+        runner,
+        ["git", "-c", "core.quotepath=false", "-C", str(fix_dir), "diff", "--stat", "--patch", "--no-renames", "--unified=3", f"{bsha}..{fsha}"],
+        label="git diff prior autofix round",
+        timeout=30,
+    )
+    if (err or proc is None or proc.returncode != 0):
+        _run_cmd_safe(runner, ["git", "-C", str(fix_dir), "fetch", "--no-tags", "origin", bsha], label="git fetch prior base_sha", timeout=45)
+        proc, err = _run_cmd_safe(
+            runner,
+            ["git", "-c", "core.quotepath=false", "-C", str(fix_dir), "diff", "--stat", "--patch", "--no-renames", "--unified=3", f"{bsha}..{fsha}"],
+            label="git diff prior autofix round",
+            timeout=30,
+        )
+    if err or proc is None or proc.returncode != 0:
+        return ""
+    raw = (proc.stdout or "").strip().encode("utf-8", errors="replace")
+    cap = max(1024, int(max_bytes))
+    if len(raw) <= cap:
+        return raw.decode("utf-8", errors="replace")
+    cut = raw.rfind(b"\n", 0, cap)
+    sliced = raw[: cut + 1] if cut >= cap // 2 else raw[:cap]
+    return sliced.decode("utf-8", errors="replace") + f"\n... [prior round diff truncated at {len(sliced)} of {len(raw)} bytes] ..."
+
+
+def inspect_fix_workspace(
+    fix_dir: Path,
+    protected_paths: Sequence[str],
+    *,
+    allow_protected_paths: bool = False,
+    trigger: str = "",
+    changed_files: Sequence[str] | None = None,
+    finding_files: Sequence[str] | None = None,
+    failure_context: str = "",
+    repo_name: str = "",
+    max_ci_extra_files: int = MAX_CI_LOG_EXTRA_FILES,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> tuple[list[str], list[str]]:
+    """Validate candidate auto-fix changes inside `fix_dir` (fail-closed, including allowed-file whitelist)."""
     proc = runner(["git", "-c", "core.quotepath=false", "-C", str(fix_dir), "status", "--porcelain=v1", "-z", "-uall"], timeout=30)
     if proc.returncode != 0:
         return [], [f"git status failed in fix workspace: {(proc.stderr or proc.stdout).strip()}"]
@@ -337,13 +860,102 @@ def inspect_fix_workspace(fix_dir: Path, protected_paths: Sequence[str], *, allo
         for line in (raw_diff.stdout or "").splitlines():
             if line.startswith(":") and "160000" in line.split("\t", 1)[0]:
                 errors.append(f"submodule gitlink change forbidden in auto-fix: {line[:100]}")
-    return sorted(touched), errors
+
+    sorted_touched = sorted(touched)
+    if changed_files is not None or trigger:
+        trig = str(trigger or "").strip().lower()
+        base_allowed = {
+            nc
+            for raw in (changed_files or ())
+            for nc, nerr in (merge_gate._normalize_repo_rel_path(raw),)
+            if not nerr and nc and (allow_protected_paths or merge_gate.matches_protected_path(nc, protected_paths) is None)
+        }
+        for norm in sorted_touched:
+            if merge_gate.is_test_file_path(norm) and not (fix_dir / norm).is_file():
+                errors.append(f"auto-fix is forbidden from deleting test file: {norm}")
+        remaining = [p for p in sorted_touched if p not in base_allowed]
+        if remaining:
+            for norm in remaining:
+                if not (fix_dir / norm).is_file():
+                    errors.append(f"auto-fix cannot delete baseline repository file outside PR changed_files: {norm}")
+            if trig == "p0-review":
+                p0_allowed = {
+                    nc
+                    for raw in (finding_files or ())
+                    for nc, nerr in (merge_gate._normalize_repo_rel_path(raw),)
+                    if not nerr and nc and (allow_protected_paths or merge_gate.matches_protected_path(nc, protected_paths) is None)
+                }
+                anchors = base_allowed | p0_allowed
+                head_files: set[str] | None = None
+                for norm in remaining:
+                    if norm in p0_allowed:
+                        continue
+                    if is_companion_test_path(norm) and not _matches_companion_test_stem(norm, anchors) and head_files is None:
+                        head_files, ls_err = _list_head_tracked_files(fix_dir, runner=runner)
+                        if ls_err:
+                            errors.append(f"failed to inspect HEAD file tree for scope validation: {ls_err}")
+                    if is_deterministic_companion_test(norm, anchors, fix_dir=fix_dir, protected_paths=protected_paths, allow_protected_paths=allow_protected_paths, head_files=head_files, runner=runner):
+                        continue
+                    errors.append(
+                        f"out-of-scope file modified for p0-review: {norm} "
+                        "(allowed: PR changed_files, P0 finding target files, or deterministic companion test under tests/test_*.py or devtools/tests/test_*.py)"
+                    )
+            elif trig == "ci-failed":
+                cap = max(0, int(max_ci_extra_files))
+                head_files_ci, ls_err = _list_head_tracked_files(fix_dir, runner=runner)
+                if ls_err:
+                    errors.append(f"failed to inspect HEAD file tree for ci-failed scope validation: {ls_err}")
+                ci_log_hits = extract_ci_log_repo_files(
+                    failure_context,
+                    head_files_ci,
+                    protected_paths,
+                    allow_protected_paths=allow_protected_paths,
+                    fix_dir=fix_dir,
+                    repo_name=repo_name,
+                )
+                ci_extra: list[str] = []
+                deferred: list[str] = []
+                for norm in remaining:
+                    if is_deterministic_companion_test(norm, base_allowed, fix_dir=fix_dir, protected_paths=protected_paths, allow_protected_paths=allow_protected_paths, head_files=head_files_ci, runner=runner):
+                        continue
+                    if norm in ci_log_hits:
+                        ci_extra.append(norm)
+                    else:
+                        deferred.append(norm)
+                extended_anchors = base_allowed | set(ci_extra)
+                for norm in deferred:
+                    if ci_extra and is_deterministic_companion_test(norm, extended_anchors, fix_dir=fix_dir, protected_paths=protected_paths, allow_protected_paths=allow_protected_paths, head_files=head_files_ci, runner=runner):
+                        continue
+                    errors.append(
+                        f"out-of-scope file modified for ci-failed without CI failure log evidence: {norm} "
+                        f"(allowed: PR changed_files, <= {cap} in-repo non-protected files explicitly cited in CI failure log, or deterministic companion test under tests/test_*.py or devtools/tests/test_*.py)"
+                    )
+                if len(ci_extra) > cap:
+                    errors.append(
+                        f"ci-failed auto-fix modified {len(ci_extra)} extra CI-referenced files (max {cap} allowed): {', '.join(ci_extra)}"
+                    )
+            else:
+                errors.append(f"unsupported auto-fix trigger {trigger!r} for workspace scope validation (fail-closed)")
+    return sorted_touched, errors
 
 
-def build_autofix_prompt(*, pr_number: int, title: str, head_sha: str, round_num: int, max_rounds: int, trigger: str, changed_files: Sequence[str], protected_paths: Sequence[str], failure_context: str, reviewer_login: str = DEFAULT_REVIEWER_BOT, coder_login: str = DEFAULT_CODER_BOT, verify_cmd_display: str = "configured local verification command", engine: str = "agy", verify_failure_context: str = "") -> str:
+def build_autofix_prompt(*, pr_number: int, title: str, head_sha: str, round_num: int, max_rounds: int, trigger: str, changed_files: Sequence[str], protected_paths: Sequence[str], failure_context: str, reviewer_login: str = DEFAULT_REVIEWER_BOT, coder_login: str = DEFAULT_CODER_BOT, verify_cmd_display: str = "configured local verification command", engine: str = "agy", verify_failure_context: str = "", finding_files: Sequence[str] = (), prior_round_context: dict[str, Any] | None = None) -> str:
     files_md = "\n".join(f"- `{f}`" for f in changed_files[:80]) or "(none)"
     prot_md = "\n".join(f"- `{p}`" for p in protected_paths) or "(none)"
     desc = f"blocking `P0` review finding(s) from `{reviewer_login}`" if trigger == "p0-review" else "failing `PR Check` CI step(s)"
+    if trigger == "p0-review":
+        extra_p0 = [f for f in finding_files if f not in set(changed_files)]
+        p0_hint = f", explicit P0 finding file(s) ({', '.join(f'`{p}`' for p in extra_p0)})" if extra_p0 else ", explicit P0 finding file(s)"
+        scope_rule = (
+            f"8. **STRICT FILE WHITELIST (`p0-review`)**: Modify ONLY PR Changed Files{p0_hint}, or their deterministic companion test files "
+            "(`tests/test_*.py` or `devtools/tests/test_*.py`). Touching any other file will be hard-rejected (`autofix-rejected`).\n"
+        )
+    else:
+        scope_rule = (
+            f"8. **STRICT FILE WHITELIST (`ci-failed`)**: Modify ONLY PR Changed Files, at most {MAX_CI_LOG_EXTRA_FILES} existing non-protected in-repo files "
+            "explicitly cited in the CI failure log below, or their deterministic companion test files (`tests/test_*.py` or `devtools/tests/test_*.py`). "
+            "Touching any other file will be hard-rejected (`autofix-rejected`).\n"
+        )
     if str(engine or "agy").strip().lower() == "codex":
         tool_rule = (
             "6. Edit ONLY repository files inside the workspace using direct file read/patch tools; do NOT run shell/test/verification commands or MCP tools, "
@@ -355,6 +967,33 @@ def build_autofix_prompt(*, pr_number: int, title: str, head_sha: str, round_num
             "6. Shell/command, MCP (including `agy-fast` / `mcp_*`), and web/URL tools are DISABLED in headless auto-fix mode "
             "(do NOT invoke Bash, terminal commands, MCP tools, or web fetch tools, even read-only ones); use ONLY built-in file read/search/edit tools. "
             f"The harness will run `{verify_cmd_display}`, verify the diff, commit, and push automatically.\n"
+        )
+    prior_sec = ""
+    if round_num >= 2 and isinstance(prior_round_context, dict) and prior_round_context:
+        p_round = prior_round_context.get("round", round_num - 1)
+        p_base = str(prior_round_context.get("base_sha") or "")[:12] or "unknown"
+        p_fix = str(prior_round_context.get("fix_sha") or head_sha)[:12] or "unknown"
+        p_trig = str(prior_round_context.get("trigger") or "unknown")
+        p_verify = str(prior_round_context.get("verify_result") or "unknown")
+        p_vcmd = str(prior_round_context.get("verify_command") or "").strip()
+        p_vdisp = f"`{p_verify}` (`{p_vcmd}`)" if p_vcmd else f"`{p_verify}`"
+        p_files = ", ".join(f"`{p}`" for p in (prior_round_context.get("changed_files") or ())) or "(not recorded)"
+        p_fids = ", ".join(f"`{fid}`" for fid in (prior_round_context.get("finding_ids") or ())) or "(none)"
+        unclosed = prior_round_context.get("unclosed_findings") or ()
+        active = prior_round_context.get("current_finding_ids") or ()
+        unclosed_md = ", ".join(f"`{fid}`" for fid in (unclosed or active)) or "(see Failure Evidence below)"
+        carry_label = "Carry-Over Unclosed Findings" if unclosed else "Active Blocking Findings"
+        p_diff = str(prior_round_context.get("diff_summary") or "").strip()
+        diff_block = f"```diff\n{p_diff}\n```" if p_diff else "*(prior commit diff unavailable; inspect current files directly)*"
+        prior_sec = (
+            f"## Prior Auto-Fix Round Summary (Round {p_round})\n"
+            f"- **Prior Trigger**: `{p_trig}` | **Commits**: `{p_base}..{p_fix}`\n"
+            f"- **Prior Changed Files**: {p_files}\n"
+            f"- **Prior Local Verification**: {p_vdisp}\n"
+            f"- **Prior Finding IDs**: {p_fids}\n"
+            f"- **{carry_label}**: {unclosed_md}\n"
+            "- **Anti-Oscillation Rule**: Do NOT revert valid fixes from the prior round or repeat an ineffective patch; resolve the remaining root cause within the allowed file whitelist, or exit without edits if human design changes are required.\n\n"
+            f"### Prior Round Diff (`{p_base}..{p_fix}`)\n{diff_block}\n\n"
         )
     verify_sec = (
         f"\n## Previous Local Verification Failure (Repair Existing Workspace Edits)\n"
@@ -374,7 +1013,9 @@ def build_autofix_prompt(*, pr_number: int, title: str, head_sha: str, round_num
         "4. Respect the repository's existing dependency policy and runtime constraints.\n"
         "5. Do NOT weaken assertions, delete tests, or suppress real lint checks to hide a bug.\n"
         f"{tool_rule}"
-        "7. If a real fix requires editing a protected path or human product decision, exit WITHOUT editing files and explain why.\n\n"
+        "7. If a real fix requires editing a protected path or human product decision, exit WITHOUT editing files and explain why.\n"
+        f"{scope_rule}\n"
+        f"{prior_sec}"
         f"## PR Changed Files ({len(changed_files)})\n{files_md}\n\n"
         f"## Failure Evidence\n```text\n{failure_context.strip()}\n```\n"
         f"{verify_sec}"
@@ -625,7 +1266,7 @@ def _reset_fix_workspace(fix_dir: Path, head_sha: str, runner: Callable[..., sub
     _run_cmd_safe(runner, ["git", "-C", str(fix_dir), "clean", "-fd"], label="git clean fix workspace", timeout=30)
 
 
-def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any], pr_files: Sequence[dict[str, Any]] | None, head_sha: str, trigger: str, failure_context: str, policy: dict[str, Any], repo_root: Path, agy_bin: str = "", codex_bin: str = "", gh_bot_path: Path, dry_run: bool = False, run_url: str = "", runner: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[str, dict[str, Any]]:
+def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any], pr_files: Sequence[dict[str, Any]] | None, head_sha: str, trigger: str, failure_context: str, review_findings: Sequence[dict[str, Any]] | None = None, policy: dict[str, Any], repo_root: Path, agy_bin: str = "", codex_bin: str = "", gh_bot_path: Path, dry_run: bool = False, run_url: str = "", runner: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[str, dict[str, Any]]:
     """Attempt one bounded auto-fix round; returns `(pushed|superseded|dry-run|escalate, info)`."""
     rev_cfg = policy.get("review") or {}
     raw_max = rev_cfg.get("max_auto_fix_rounds", 0)
@@ -681,16 +1322,51 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
     coder_role = str(af_cfg.get("coder_role") or "coder").strip()
     coder_login = str(af_cfg.get("coder_login") or DEFAULT_CODER_BOT).strip()
     trusted = trusted_marker_authors(repo, bot_login=bot_login, coder_login=coder_login)
-    used, seen_shas, cnt_err = count_autofix_rounds(repo, pr_number, trusted_authors=trusted, runner=runner)
+    used, seen_shas, round_records, cnt_err = fetch_autofix_round_history(repo, pr_number, trusted_authors=trusted, runner=runner)
     if used is None:
         return _esc("autofix-error", [cnt_err])
-    if head_sha.lower() in seen_shas:
-        return _esc("autofix-exhausted", [f"auto-fix was already attempted on commit `{head_sha[:12]}` ({used}/{max_rounds} rounds used)."], rounds_used=used, max_rounds=max_rounds)
+    head_low = head_sha.lower()
+    if existing_claim := next((r for r in round_records if r["base_sha"] == head_low), None):
+        c_round = int(existing_claim["round"])
+        return "superseded", {
+            "reason": f"superseded: idempotent base_sha+round check matched existing claim (round={c_round}, base_sha={head_low[:12]})",
+            "round": c_round,
+            "base_sha": head_low,
+            "fix_sha": existing_claim.get("fix_sha", ""),
+        }
     if used >= max_rounds:
         return _esc("autofix-exhausted", [f"auto-fix round budget exhausted ({used}/{max_rounds} rounds used); manual fix required."], rounds_used=used, max_rounds=max_rounds)
     next_round = used + 1
+    if (head_low, next_round) in {(r["base_sha"], int(r["round"])) for r in round_records} or any(int(r["round"]) == next_round for r in round_records):
+        return "superseded", {
+            "reason": f"superseded: auto-fix round {next_round} already claimed before execution",
+            "round": next_round,
+            "base_sha": head_low,
+        }
+
+    p0_findings = parse_p0_findings_from_review(failure_context, review_findings=review_findings) if trigger == "p0-review" else []
+    p0_finding_files = sorted({
+        f["path"]
+        for f in p0_findings
+        if allow_prot or merge_gate.matches_protected_path(f["path"], protected_paths) is None
+    })
+    current_fingerprint = compute_failure_fingerprint(trigger, failure_context, review_findings=review_findings) if failure_context.strip() else ""
+    current_finding_ids = extract_round_finding_ids(trigger, failure_context, review_findings=review_findings) if failure_context.strip() else []
+    prior_round = round_records[-1] if round_records else None
+    if prior_round is not None and current_fingerprint and prior_round.get("failure_fingerprint") == current_fingerprint:
+        return _esc(
+            "autofix-circuit-breaker",
+            [
+                f"auto-fix circuit breaker triggered: consecutive rounds hit identical normalized failure fingerprint `{current_fingerprint}`; "
+                f"escalating directly to needs-human without spending round {next_round}/{max_rounds} budget."
+            ],
+            failure_fingerprint=current_fingerprint,
+            rounds_used=used,
+            max_rounds=max_rounds,
+        )
+
     if dry_run:
-        return "dry-run", {"round": next_round, "max_rounds": max_rounds, "trigger": trigger, "head_branch": head_branch}
+        return "dry-run", {"round": next_round, "max_rounds": max_rounds, "trigger": trigger, "head_branch": head_branch, "failure_fingerprint": current_fingerprint}
     candidates, cand_err = resolve_autofix_candidates(af_cfg, agy_bin=agy_bin, codex_bin=codex_bin)
     if not candidates:
         return _esc("autofix-error", [cand_err])
@@ -740,6 +1416,32 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
             if err:
                 return _esc("autofix-error", [err])
 
+        prior_round_ctx: dict[str, Any] | None = None
+        if next_round >= 2 and prior_round is not None:
+            prior_diff = compute_prior_round_diff(
+                fix_dir,
+                prior_round["base_sha"],
+                prior_round.get("fix_sha") or head_sha,
+                head_sha=head_sha,
+                runner=runner,
+            )
+            prior_round_ctx = {
+                **prior_round,
+                "diff_summary": prior_diff,
+                "unclosed_findings": compute_unclosed_findings(prior_round.get("finding_ids") or (), current_finding_ids),
+                "current_finding_ids": current_finding_ids,
+            }
+
+        scope_kw: dict[str, Any] = {
+            "allow_protected_paths": allow_prot,
+            "trigger": trigger,
+            "changed_files": sorted_changed,
+            "finding_files": p0_finding_files,
+            "failure_context": failure_context,
+            "repo_name": repo,
+            "runner": runner,
+        }
+
         total_budget = max(timeout_sec, min(timeout_sec * 2, 900))
         overall_deadline = time.monotonic() + total_budget
 
@@ -770,7 +1472,7 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
                 failed_traces.append(f"fallback {cand['engine']}/{cand['model'] or 'default'} skipped: wall-clock budget exhausted")
                 break
             cand_label = f"{cand['engine']}/{cand['model'] or 'default'}"
-            prompt = build_autofix_prompt(pr_number=pr_number, title=pr_title, head_sha=head_sha, round_num=next_round, max_rounds=max_rounds, trigger=trigger, changed_files=sorted_changed, protected_paths=protected_paths, failure_context=failure_context, reviewer_login=bot_login, coder_login=coder_login, verify_cmd_display=verify_disp, engine=cand["engine"])
+            prompt = build_autofix_prompt(pr_number=pr_number, title=pr_title, head_sha=head_sha, round_num=next_round, max_rounds=max_rounds, trigger=trigger, changed_files=sorted_changed, protected_paths=protected_paths, failure_context=failure_context, reviewer_login=bot_login, coder_login=coder_login, verify_cmd_display=verify_disp, engine=cand["engine"], finding_files=p0_finding_files, prior_round_context=prior_round_ctx)
             ok_fix, fix_detail = _exec_candidate(cand, prompt)
             last_fix_detail = fix_detail
             if not ok_fix:
@@ -785,7 +1487,7 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
                 return _esc("autofix-failed", blockers, round=next_round, max_rounds=max_rounds)
 
             normalize_fix_workspace_lf(fix_dir, protected_paths, allow_protected_paths=allow_prot, runner=runner)
-            touched, diff_errs = inspect_fix_workspace(fix_dir, protected_paths, allow_protected_paths=allow_prot, runner=runner)
+            touched, diff_errs = inspect_fix_workspace(fix_dir, protected_paths, **scope_kw)
             if diff_errs:
                 no_changes = any("no file changes" in e for e in diff_errs)
                 if no_changes and _is_engine_noop_glitch(fix_detail) and idx + 1 < len(candidates):
@@ -829,19 +1531,19 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
                 if v_attempt < max_verify_retries and (overall_deadline - time.monotonic()) >= 60:
                     verify_retries_used += 1
                     print(f"[autofix] round {next_round}/{max_rounds} local verify failed (rc={dc.returncode}); running in-sandbox self-repair {verify_retries_used}/{max_verify_retries} with {active_cand['engine']}/{active_cand['model'] or 'default'}", file=sys.stderr, flush=True)
-                    retry_prompt = build_autofix_prompt(pr_number=pr_number, title=pr_title, head_sha=head_sha, round_num=next_round, max_rounds=max_rounds, trigger=trigger, changed_files=sorted_changed, protected_paths=protected_paths, failure_context=failure_context, reviewer_login=bot_login, coder_login=coder_login, verify_cmd_display=verify_disp, engine=active_cand["engine"], verify_failure_context=full_tail[-3000:])
+                    retry_prompt = build_autofix_prompt(pr_number=pr_number, title=pr_title, head_sha=head_sha, round_num=next_round, max_rounds=max_rounds, trigger=trigger, changed_files=sorted_changed, protected_paths=protected_paths, failure_context=failure_context, reviewer_login=bot_login, coder_login=coder_login, verify_cmd_display=verify_disp, engine=active_cand["engine"], verify_failure_context=full_tail[-3000:], finding_files=p0_finding_files, prior_round_context=prior_round_ctx)
                     ok_ret, ret_detail = _exec_candidate(active_cand, retry_prompt, allow_agy_retry=False)
                     if not ok_ret and _is_quota_error(ret_detail) and active_idx + 1 < len(candidates):
                         next_cand = candidates[active_idx + 1]
                         print(f"[autofix] in-sandbox repair hit quota on {active_cand['engine']}/{active_cand['model'] or 'default'}; switching to {next_cand['engine']}/{next_cand['model'] or 'default'}", file=sys.stderr, flush=True)
                         active_cand = next_cand
                         active_idx += 1
-                        retry_prompt = build_autofix_prompt(pr_number=pr_number, title=pr_title, head_sha=head_sha, round_num=next_round, max_rounds=max_rounds, trigger=trigger, changed_files=sorted_changed, protected_paths=protected_paths, failure_context=failure_context, reviewer_login=bot_login, coder_login=coder_login, verify_cmd_display=verify_disp, engine=active_cand["engine"], verify_failure_context=full_tail[-3000:])
+                        retry_prompt = build_autofix_prompt(pr_number=pr_number, title=pr_title, head_sha=head_sha, round_num=next_round, max_rounds=max_rounds, trigger=trigger, changed_files=sorted_changed, protected_paths=protected_paths, failure_context=failure_context, reviewer_login=bot_login, coder_login=coder_login, verify_cmd_display=verify_disp, engine=active_cand["engine"], verify_failure_context=full_tail[-3000:], finding_files=p0_finding_files, prior_round_context=prior_round_ctx)
                         ok_ret, ret_detail = _exec_candidate(active_cand, retry_prompt, allow_agy_retry=False)
                     if not ok_ret:
                         return _esc("autofix-check-failed", [f"auto-fix round {next_round}/{max_rounds} failed local `{verify_disp}` (rc={dc.returncode}) and in-sandbox repair failed: {ret_detail}; commit discarded.", f"tail: {short_tail}"], round=next_round, max_rounds=max_rounds)
                     normalize_fix_workspace_lf(fix_dir, protected_paths, allow_protected_paths=allow_prot, runner=runner)
-                    touched, diff_errs = inspect_fix_workspace(fix_dir, protected_paths, allow_protected_paths=allow_prot, runner=runner)
+                    touched, diff_errs = inspect_fix_workspace(fix_dir, protected_paths, **scope_kw)
                     if diff_errs:
                         return _esc("autofix-rejected", [f"auto-fix round {next_round}/{max_rounds} rejected after verify self-repair: {e}" for e in diff_errs], round=next_round, max_rounds=max_rounds)
                     continue
@@ -861,6 +1563,16 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
         if live_oid.lower() != head_sha.lower():
             return "superseded", {"reason": f"PR head moved before push: reviewed {head_sha[:12]}, remote {live_oid[:12]}"}
 
+        live_used, _, live_records, live_cnt_err = fetch_autofix_round_history(repo, pr_number, trusted_authors=trusted, runner=runner)
+        if live_used is None:
+            return _esc("autofix-error", [f"failed pre-push idempotency check: {live_cnt_err}"])
+        if any(r["base_sha"] == head_low or int(r["round"]) >= next_round for r in live_records):
+            return "superseded", {
+                "reason": f"superseded: concurrent auto-fix claim detected for base_sha={head_low[:12]} / round={next_round} before push",
+                "round": next_round,
+                "base_sha": head_low,
+            }
+
         commit_msg = f"fix(autopilot): 自动修复 PR #{pr_number} 的 {trigger}（第 {next_round}/{max_rounds} 轮）"
         _, err = _step(["git", "-C", str(fix_dir), "add", "-A", "--", *touched], "git add", 30, "git add failed")
         if err:
@@ -877,16 +1589,36 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
         mode_desc = "--mode accept-edits --sandbox --no-server" if used_engine == "agy" else "-s workspace-write"
         fb_note = f"（已降级，前序失败 {len(failed_traces)} 次）" if fallback_used else ""
         vr_note = f"（含 {verify_retries_used} 次沙盒自纠）" if verify_retries_used else ""
+        verify_res_str = (
+            (f"passed (verify_retries={verify_retries_used})" if verify_retries_used else "passed")
+            if run_verify
+            else "skipped"
+        )
+        round_meta = build_round_metadata(
+            pr_number=pr_number,
+            round_num=next_round,
+            base_sha=head_sha,
+            fix_sha=new_sha,
+            trigger=trigger,
+            finding_ids=current_finding_ids,
+            changed_files=touched,
+            verify_command=verify_disp if run_verify else "",
+            verify_result=verify_res_str,
+            failure_fingerprint=current_fingerprint,
+            supersedes=prior_round.get("fix_sha") if prior_round else None,
+        )
 
-        # Record persistent round-claim comment BEFORE push (fail-closed)
+        # Record persistent round-claim comment + structured metadata BEFORE push (fail-closed)
         files_md = ", ".join(f"`{p}`" for p in touched[:15]) + (f"（另含 {len(touched) - 15} 个文件）" if len(touched) > 15 else "")
         note = [
             autofix_marker(pr_number, next_round, head_sha, trigger),
+            autofix_round_meta_marker(round_meta),
             f"### PR Autopilot 自动修复：第 `{next_round}/{max_rounds}` 轮（`{trigger}`）",
             "",
             f"- **引擎 / 模型**：`{used_engine}` / `{used_model}`（`{mode_desc}`）{fb_note} | **提交者**：`{coder_login}`",
             f"- **基准 SHA**：`{head_sha[:12]}` → **修复 SHA**：`{new_sha[:12] or '待生成'}`",
             f"- **改动文件（{len(touched)}）**：{files_md}",
+            f"- **失败指纹**：`{current_fingerprint}`",
             f"- **本地门禁**：`{verify_disp}` **通过**{vr_note}" if run_verify else "- **本地门禁**：策略配置跳过",
             *([f"- **运行日志**：{run_url}"] if run_url else []),
             "",
@@ -911,6 +1643,10 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
             "fix_sha": new_sha,
             "head_branch": head_branch,
             "changed_files": touched,
+            "finding_ids": current_finding_ids,
+            "verify_result": verify_res_str,
+            "failure_fingerprint": current_fingerprint,
+            "round_meta": round_meta,
         }
     finally:
         _safe_rmtree(td_path, warn_only=True)

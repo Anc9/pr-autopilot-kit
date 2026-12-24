@@ -137,15 +137,41 @@ def _evaluate_checks(
     return len(rollup), passed, blockers
 
 
+def has_prior_changes_requested(
+    reviews: Any,
+    required_reviewers: frozenset[str],
+) -> bool:
+    """Return True iff trusted reviewer bot previously requested changes on any commit."""
+    if not isinstance(reviews, list):
+        return False
+    lower_reviewers = {r.lower() for r in required_reviewers}
+    for rev in reviews:
+        if not isinstance(rev, dict):
+            continue
+        login = str(((rev.get("author") or {}).get("login")) or "").strip().lower()
+        if login not in lower_reviewers:
+            continue
+        oid = str(((rev.get("commit") or {}).get("oid")) or "").strip()
+        if not oid:
+            continue
+        state = _norm_upper(rev.get("state"))
+        if state == "CHANGES_REQUESTED":
+            return True
+        if state == "DISMISSED" and "REQUEST_CHANGES" in str(rev.get("body") or ""):
+            return True
+    return False
+
+
 def _evaluate_reviews(
     reviews: Any,
     head_oid: str,
     required_reviewers: frozenset[str],
 ) -> tuple[bool, list[str]]:
-    if not head_oid:
+    head_clean = (head_oid or "").strip()
+    if not head_clean:
         return False, ["missing headRefOid for review matching"]
     if not isinstance(reviews, list) or len(reviews) == 0:
-        return False, [f"no reviews found for head {head_oid[:12]}"]
+        return False, [f"no reviews found for head {head_clean[:12]}"]
 
     lower_reviewers = {r.lower() for r in required_reviewers}
     decisive_for_head: list[tuple[str, int, str]] = []
@@ -158,7 +184,7 @@ def _evaluate_reviews(
             continue
         commit = rev.get("commit") or {}
         commit_oid = str(commit.get("oid") or "").strip()
-        if commit_oid != head_oid:
+        if not commit_oid or commit_oid.lower() != head_clean.lower():
             continue
         state = _norm_upper(rev.get("state"))
         if state in {"APPROVED", "CHANGES_REQUESTED"}:
@@ -167,7 +193,11 @@ def _evaluate_reviews(
 
     reviewer_disp = next((r for r in sorted(required_reviewers) if r.endswith("[bot]")), next(iter(sorted(required_reviewers)), "reviewer[bot]"))
     if not decisive_for_head:
-        return False, [f"missing APPROVED review from {reviewer_disp} for head {head_oid[:12]}"]
+        if has_prior_changes_requested(reviews, required_reviewers):
+            return False, [
+                f"missing APPROVED review from {reviewer_disp} for head {head_clean[:12]} (exact-head re-review required after prior CHANGES_REQUESTED)"
+            ]
+        return False, [f"missing APPROVED review from {reviewer_disp} for head {head_clean[:12]}"]
 
     decisive_for_head.sort(key=lambda entry: (entry[0], entry[1]))
     latest_state = decisive_for_head[-1][2]
@@ -206,7 +236,8 @@ def evaluate_merge_gate(
     if merge_state_status in BAD_MERGE_STATES:
         blockers.append(f"PR mergeStateStatus is {merge_state_status}")
 
-    if require_review:
+    prior_cr = has_prior_changes_requested(pr_data.get("reviews"), required_reviewers)
+    if require_review or prior_cr:
         review_ok, review_blockers = _evaluate_reviews(pr_data.get("reviews"), head_oid, required_reviewers)
         blockers.extend(review_blockers)
     else:
