@@ -33,6 +33,7 @@ DEFAULT_GIT_CHECKOUT_TIMEOUT_SEC = 180
 DEFAULT_GIT_PUSH_TIMEOUT_SEC = 120
 DEFAULT_MAX_LOG_BYTES = 24000
 DEFAULT_PRIOR_DIFF_MAX_BYTES = 12000
+DEFAULT_RUN_LOG_RETRY_DELAYS: tuple[float, ...] = (4.0, 8.0, 15.0)
 MAX_CI_LOG_EXTRA_FILES = 3
 AUTOFIX_ROUND_SCHEMA = "autofix-round/1"
 VALID_AUTOFIX_TRIGGERS: frozenset[str] = frozenset({"p0-review", "ci-failed"})
@@ -89,6 +90,25 @@ _VOLATILE_HEX_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
 _L1_STEP_FAIL_RE = re.compile(r"\|\s*`([A-Za-z0-9_.-]+)`\s*\|\s*\*\*FAIL\*\*\s*\|")
 _NON_DRIFT_ERROR_RE = re.compile(r"\[FAIL\]\s+suite=|Traceback \(most recent call last\):|dev_check\s*\([^)]*\):\s*FAIL|FAILED\s*\(", re.IGNORECASE)
 _QUOTA_ERROR_RE = re.compile(r"\b429\b|resource_exhausted|quota\s+exceeded|rate[_\s-]?limit|too\s+many\s+requests", re.IGNORECASE)
+_TRANSIENT_RUN_LOG_ERR_RE = re.compile(
+    r"\blog\s+not\s+found\b|\bhttp\s*(?:404|502|503|504)\b|\bbad\s+gateway\b|\bservice\s+unavailable\b|\btls\s+handshake\s+timeout\b",
+    re.IGNORECASE,
+)
+_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_GIT_GH_CRED_ARGS: tuple[str, ...] = (
+    "-c",
+    "http.https://github.com/.extraheader=",
+    "-c",
+    "credential.helper=",
+    "-c",
+    "credential.helper=!gh auth git-credential",
+)
+
+
+def _github_https_remote_url(repo: str) -> str:
+    """Return canonical GitHub HTTPS clone URL for a validated `owner/repo` slug."""
+    slug = str(repo or "").strip()
+    return f"https://github.com/{slug}.git" if _REPO_SLUG_RE.fullmatch(slug) else ""
 
 
 def resolve_verify_command(af_cfg: dict[str, Any]) -> list[str]:
@@ -106,11 +126,16 @@ def _resolve_temp_dir() -> str | None:
 
 
 def _safe_rmtree(path: Path, *, max_retries: int = 5, retry_delay: float = 0.25, warn_only: bool = False) -> bool:
-    """Remove a directory tree safely on Windows (chmod read-only .git files + bounded WinError 32 retry)."""
-    if not path.exists():
+    """Remove a directory tree safely on Windows/POSIX (chmod read-only .git files + bounded WinError 32 retry)."""
+    if not os.path.lexists(str(path)):
         return True
 
     def _on_error(func: Callable[..., Any], p: str, exc: Any) -> None:
+        err = exc if isinstance(exc, BaseException) else exc[1]
+        if isinstance(err, FileNotFoundError):
+            return
+        if func not in (os.unlink, os.remove, os.rmdir):
+            raise err
         try:
             os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
         except OSError:
@@ -123,14 +148,15 @@ def _safe_rmtree(path: Path, *, max_retries: int = 5, retry_delay: float = 0.25,
             pass
         try:
             func(p)
+        except FileNotFoundError:
+            return
         except OSError:
-            err = exc if isinstance(exc, BaseException) else exc[1]
             raise err
 
     last_exc: OSError | None = None
     attempts = max(1, int(max_retries))
     for attempt in range(1, attempts + 1):
-        if not path.exists():
+        if not os.path.lexists(str(path)):
             return True
         try:
             if sys.version_info >= (3, 12):
@@ -502,15 +528,31 @@ def compute_unclosed_findings(prior_finding_ids: Sequence[str], current_finding_
     return unclosed
 
 
-def fetch_failed_run_log(repo: str, run_id: int | str, *, max_bytes: int = DEFAULT_MAX_LOG_BYTES, runner: Callable[..., subprocess.CompletedProcess[str]]) -> tuple[str, str]:
+def fetch_failed_run_log(
+    repo: str,
+    run_id: int | str,
+    *,
+    max_bytes: int = DEFAULT_MAX_LOG_BYTES,
+    retry_delays: Sequence[float] = DEFAULT_RUN_LOG_RETRY_DELAYS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> tuple[str, str]:
     rid = str(run_id or "").strip()
     if not rid.isdigit():
         return "", "missing numeric workflow_run id for failed log retrieval"
-    proc, err = _run_cmd_safe(runner, ["gh", "run", "view", rid, "-R", repo, "--log-failed"], label="gh run view --log-failed", timeout=45)
-    if err or proc is None:
-        return "", err or "gh run view --log-failed failed"
-    if proc.returncode != 0:
-        return "", f"gh run view --log-failed failed (rc={proc.returncode}): {(proc.stderr or proc.stdout or '').strip()[-300:]}"
+    proc: subprocess.CompletedProcess[str] | None = None
+    for delay in (*retry_delays, None):
+        proc, err = _run_cmd_safe(runner, ["gh", "run", "view", rid, "-R", repo, "--log-failed"], label="gh run view --log-failed", timeout=45)
+        if err or proc is None:
+            return "", err or "gh run view --log-failed failed"
+        if proc.returncode == 0:
+            break
+        detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        if delay is not None and _TRANSIENT_RUN_LOG_ERR_RE.search(detail):
+            sleep_fn(float(delay))
+            continue
+        return "", f"gh run view --log-failed failed (rc={proc.returncode}): {detail}"
+    assert proc is not None
     cleaned = _ANSI_RE.sub("", proc.stdout or "")
     raw, limit = cleaned.encode("utf-8", errors="replace"), max(2048, int(max_bytes))
     if len(raw) > limit:
@@ -774,6 +816,7 @@ def compute_prior_round_diff(
     fix_sha: str,
     *,
     head_sha: str = "",
+    remote_url: str = "",
     max_bytes: int = DEFAULT_PRIOR_DIFF_MAX_BYTES,
     runner: Callable[..., subprocess.CompletedProcess[str]],
 ) -> str:
@@ -788,7 +831,9 @@ def compute_prior_round_diff(
         timeout=30,
     )
     if (err or proc is None or proc.returncode != 0):
-        _run_cmd_safe(runner, ["git", "-C", str(fix_dir), "fetch", "--no-tags", "origin", bsha], label="git fetch prior base_sha", timeout=45)
+        fp, ferr = _run_cmd_safe(runner, ["git", *_GIT_GH_CRED_ARGS, "-C", str(fix_dir), "fetch", "--no-tags", "origin", bsha], label="git fetch prior base_sha", timeout=45)
+        if (ferr or fp is None or fp.returncode != 0) and remote_url:
+            _run_cmd_safe(runner, ["git", *_GIT_GH_CRED_ARGS, "-C", str(fix_dir), "fetch", "--no-tags", "--", remote_url, bsha], label="git fetch prior base_sha via remote URL", timeout=45)
         proc, err = _run_cmd_safe(
             runner,
             ["git", "-c", "core.quotepath=false", "-C", str(fix_dir), "diff", "--stat", "--patch", "--no-renames", "--unified=3", f"{bsha}..{fsha}"],
@@ -1286,7 +1331,7 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
         return _esc("fork-pr", ["cross-repository/unknown fork PR excluded from auto-fix"])
     default_branch = str(policy.get("default_branch") or "main").strip() or "main"
     head_branch = str(pr_meta.get("headRefName") or "").strip()
-    if not head_branch or head_branch == default_branch:
+    if not head_branch or head_branch == default_branch or head_branch.startswith("-") or default_branch.startswith("-"):
         return _esc(trigger, [f"unsafe/missing PR headRefName: {head_branch!r}"])
 
     am_cfg = ((policy.get("merge_gate") or {}).get("auto_merge")) or {}
@@ -1383,15 +1428,24 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
             return None, f"{desc}: {(p.stderr or p.stdout).strip()[-240:]}"
         return p, ""
 
-    _, err = _step(["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", f"+refs/heads/{head_branch}:refs/remotes/origin/{head_branch}"], f"git fetch `{head_branch}`", DEFAULT_GIT_FETCH_TIMEOUT_SEC, f"failed to fetch PR branch `{head_branch}`")
+    refspec = f"+refs/heads/{head_branch}:refs/remotes/origin/{head_branch}"
+    remote_url = _github_https_remote_url(repo)
+    use_remote_url_in_fix_dir = False
+    initial_fetch_err = ""
+    _, err = _step(["git", "-C", str(repo_root), "fetch", "--no-tags", "origin", refspec], f"git fetch `{head_branch}`", DEFAULT_GIT_FETCH_TIMEOUT_SEC, f"failed to fetch PR branch `{head_branch}`")
+    if err and remote_url:
+        use_remote_url_in_fix_dir = True
+        initial_fetch_err = err
+        err = ""
     if err:
         return _esc("autofix-error", [err])
-    oid_p, oid_err = _run_cmd_safe(runner, ["git", "-C", str(repo_root), "rev-parse", f"refs/remotes/origin/{head_branch}"], label="git rev-parse PR branch", timeout=15)
-    if oid_err or oid_p is None:
-        return _esc("autofix-error", [f"failed to verify fetched PR branch tip: {oid_err}"])
-    fetched_oid = (oid_p.stdout or "").strip()
-    if oid_p.returncode != 0 or fetched_oid.lower() != head_sha.lower():
-        return "superseded", {"reason": f"PR branch moved during fetch: expected {head_sha[:12]}, got {fetched_oid[:12]}"}
+    if not use_remote_url_in_fix_dir:
+        oid_p, oid_err = _run_cmd_safe(runner, ["git", "-C", str(repo_root), "rev-parse", f"refs/remotes/origin/{head_branch}"], label="git rev-parse PR branch", timeout=15)
+        if oid_err or oid_p is None:
+            return _esc("autofix-error", [f"failed to verify fetched PR branch tip: {oid_err}"])
+        fetched_oid = (oid_p.stdout or "").strip()
+        if oid_p.returncode != 0 or fetched_oid.lower() != head_sha.lower():
+            return "superseded", {"reason": f"PR branch moved during fetch: expected {head_sha[:12]}, got {fetched_oid[:12]}"}
 
     timeout_sec = int(af_cfg.get("timeout_sec") or DEFAULT_AUTOFIX_TIMEOUT_SEC)
     run_verify = bool(af_cfg.get("run_verify", af_cfg.get("run_dev_check", True)))
@@ -1407,14 +1461,49 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
     try:
         empty_hooks, fix_dir = td_path / "empty-hooks", td_path / "repo"
         empty_hooks.mkdir()
-        for cmd, lbl, to, desc in (
-            (["git", "-c", f"core.hooksPath={empty_hooks}", "clone", "--no-checkout", str(repo_root), str(fix_dir)], "git clone isolated fix repo", DEFAULT_GIT_CLONE_TIMEOUT_SEC, "failed to create isolated fix clone"),
-            (["git", "-C", str(fix_dir), "config", "--local", "core.hooksPath", str(empty_hooks)], "git config core.hooksPath", 15, "failed to isolate hooksPath in fix clone"),
-            (["git", "-C", str(fix_dir), "checkout", "-B", head_branch, head_sha], f"git checkout {head_sha[:12]}", DEFAULT_GIT_CHECKOUT_TIMEOUT_SEC, f"failed to checkout {head_sha[:12]} in fix clone"),
-        ):
-            _, err = _step(cmd, lbl, to, desc)
+        if use_remote_url_in_fix_dir:
+            default_refspec = f"+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}"
+            _, local_clone_err = _step(
+                ["git", "-c", f"core.hooksPath={empty_hooks}", "clone", "--no-checkout", str(repo_root), str(fix_dir)],
+                "git clone isolated fix repo",
+                DEFAULT_GIT_CLONE_TIMEOUT_SEC,
+                "failed to create isolated fix clone",
+            )
+            if local_clone_err:
+                _safe_rmtree(fix_dir, max_retries=2, retry_delay=0.05, warn_only=True)
+                _, rem_clone_err = _step(
+                    ["git", "-c", f"core.hooksPath={empty_hooks}", *_GIT_GH_CRED_ARGS, "clone", "--no-checkout", "--filter=blob:none", "--", remote_url, str(fix_dir)],
+                    "git clone isolated fix repo from remote",
+                    DEFAULT_GIT_CLONE_TIMEOUT_SEC,
+                    "failed to create isolated fix clone from remote",
+                )
+                if rem_clone_err:
+                    return _esc("autofix-error", [rem_clone_err, f"initial repo_root fetch error: {initial_fetch_err}"])
+            for cmd, lbl, to, desc in (
+                (["git", "-C", str(fix_dir), "config", "--local", "core.hooksPath", str(empty_hooks)], "git config core.hooksPath", 15, "failed to isolate hooksPath in fix clone"),
+                (["git", *_GIT_GH_CRED_ARGS, "-C", str(fix_dir), "fetch", "--no-tags", "--", remote_url, default_refspec, refspec], f"git fetch `{head_branch}` in isolated clone", DEFAULT_GIT_FETCH_TIMEOUT_SEC, f"failed to fetch PR branch `{head_branch}` in isolated clone"),
+            ):
+                _, err = _step(cmd, lbl, to, desc)
+                if err:
+                    return _esc("autofix-error", [err, f"initial repo_root fetch error: {initial_fetch_err}"])
+            oid_p, oid_err = _run_cmd_safe(runner, ["git", "-C", str(fix_dir), "rev-parse", f"refs/remotes/origin/{head_branch}"], label="git rev-parse PR branch", timeout=15)
+            if oid_err or oid_p is None:
+                return _esc("autofix-error", [f"failed to verify fetched PR branch tip: {oid_err}"])
+            fetched_oid = (oid_p.stdout or "").strip()
+            if oid_p.returncode != 0 or fetched_oid.lower() != head_sha.lower():
+                return "superseded", {"reason": f"PR branch moved during fetch: expected {head_sha[:12]}, got {fetched_oid[:12]}"}
+            _, err = _step(["git", "-C", str(fix_dir), "checkout", "-B", head_branch, head_sha], f"git checkout {head_sha[:12]}", DEFAULT_GIT_CHECKOUT_TIMEOUT_SEC, f"failed to checkout {head_sha[:12]} in fix clone")
             if err:
                 return _esc("autofix-error", [err])
+        else:
+            for cmd, lbl, to, desc in (
+                (["git", "-c", f"core.hooksPath={empty_hooks}", "clone", "--no-checkout", str(repo_root), str(fix_dir)], "git clone isolated fix repo", DEFAULT_GIT_CLONE_TIMEOUT_SEC, "failed to create isolated fix clone"),
+                (["git", "-C", str(fix_dir), "config", "--local", "core.hooksPath", str(empty_hooks)], "git config core.hooksPath", 15, "failed to isolate hooksPath in fix clone"),
+                (["git", "-C", str(fix_dir), "checkout", "-B", head_branch, head_sha], f"git checkout {head_sha[:12]}", DEFAULT_GIT_CHECKOUT_TIMEOUT_SEC, f"failed to checkout {head_sha[:12]} in fix clone"),
+            ):
+                _, err = _step(cmd, lbl, to, desc)
+                if err:
+                    return _esc("autofix-error", [err])
 
         prior_round_ctx: dict[str, Any] | None = None
         if next_round >= 2 and prior_round is not None:
@@ -1423,6 +1512,7 @@ def attempt_bounded_autofix(*, repo: str, pr_number: int, pr_meta: dict[str, Any
                 prior_round["base_sha"],
                 prior_round.get("fix_sha") or head_sha,
                 head_sha=head_sha,
+                remote_url=remote_url,
                 runner=runner,
             )
             prior_round_ctx = {

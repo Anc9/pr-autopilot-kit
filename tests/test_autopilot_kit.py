@@ -3367,6 +3367,187 @@ class AutopilotKitTests(unittest.TestCase):
         self.assertTrue(review_ran["called"])
         self.assertEqual((rc_ft, res_ft["status"], res_ft["review_action"]), (0, "merged", "submitted"), res_ft)
 
+    def test_fetch_failed_run_log_transient_retry_and_non_transient_fail_fast(self) -> None:
+        sleeps: list[float] = []
+        calls = {"n": 0}
+
+        def _flaky_log_runner(cmd, **_kw):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                return subprocess.CompletedProcess(cmd, 1, "", "log not found: 162257405773\n")
+            return subprocess.CompletedProcess(cmd, 0, "\x1b[31mFAILED (failures=1)\x1b[0m\n", "")
+
+        txt, err = PR_AUTOFIX.fetch_failed_run_log(
+            "Anc9/Bms-Agent",
+            162257405773,
+            retry_delays=(0.5, 1.0, 2.0),
+            sleep_fn=sleeps.append,
+            runner=_flaky_log_runner,
+        )
+        self.assertEqual(err, "")
+        self.assertEqual(txt, "FAILED (failures=1)")
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(sleeps, [0.5, 1.0])
+
+        # Exhausting all transient retries fails closed
+        sleeps_exh: list[float] = []
+        txt_e, err_e = PR_AUTOFIX.fetch_failed_run_log(
+            "Anc9/Bms-Agent",
+            162257405773,
+            retry_delays=(0.25, 0.5),
+            sleep_fn=sleeps_exh.append,
+            runner=lambda c, **_k: subprocess.CompletedProcess(c, 1, "", "HTTP 404: log not found"),
+        )
+        self.assertEqual(txt_e, "")
+        self.assertIn("log not found", err_e)
+        self.assertEqual(sleeps_exh, [0.25, 0.5])
+
+        # Non-transient error (e.g. HTTP 403 / auth error) fails immediately with 0 retries
+        sleeps_perm: list[float] = []
+        perm_calls = {"n": 0}
+
+        def _perm_runner(cmd, **_kw):
+            perm_calls["n"] += 1
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 403: Resource not accessible by integration")
+
+        txt_p, err_p = PR_AUTOFIX.fetch_failed_run_log(
+            "Anc9/Bms-Agent",
+            162257405773,
+            retry_delays=(1.0, 2.0),
+            sleep_fn=sleeps_perm.append,
+            runner=_perm_runner,
+        )
+        self.assertEqual(txt_p, "")
+        self.assertIn("HTTP 403", err_p)
+        self.assertEqual(perm_calls["n"], 1)
+        self.assertEqual(sleeps_perm, [])
+
+    def test_autofix_missing_origin_and_broken_repo_root_remote_clone_fallback_and_posix_rmtree(self) -> None:
+        # 1) _safe_rmtree must not invoke non-unlink callbacks like os.open(path) without flags
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "sub"
+            d.mkdir()
+            open_called = {"bad": False}
+
+            def _fake_os_open(p, flags):  # requires 2 positional args like POSIX os.open
+                open_called["bad"] = True
+                return 0
+
+            def _fake_rmtree(_p, onexc=None, onerror=None):
+                cb = onexc or onerror
+                assert cb is not None
+                if onexc is not None:
+                    cb(_fake_os_open, str(d), PermissionError(13, "Permission denied"))
+                else:
+                    cb(_fake_os_open, str(d), (PermissionError, PermissionError(13, "Permission denied"), None))
+
+            with mock.patch.object(PR_AUTOFIX.shutil, "rmtree", side_effect=_fake_rmtree):
+                ok = PR_AUTOFIX._safe_rmtree(d, max_retries=2, retry_delay=0.0, warn_only=True)
+            self.assertFalse(ok)
+            self.assertFalse(open_called["bad"])
+
+        # 2) Real git end-to-end test: missing `origin` on repo_root AND completely non-git repo_root
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            remote_bare = base / "remote.git"
+            seed = base / "seed"
+            subprocess.run(["git", "init", "--bare", str(remote_bare)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main", str(seed)], check=True, capture_output=True)
+            for k, v in (("user.name", "Tester"), ("user.email", "t@example.com")):
+                subprocess.run(["git", "-C", str(seed), "config", k, v], check=True, capture_output=True)
+            (seed / "app").mkdir()
+            (seed / "app/calc.py").write_text("VALUE = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(seed), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "commit", "-m", "init main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "remote", "add", "origin", str(remote_bare)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            subprocess.run(["git", "-C", str(seed), "checkout", "-b", "feat/no-origin"], check=True, capture_output=True)
+            (seed / "app/calc.py").write_text("VALUE = 2\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(seed), "commit", "-am", "pr change"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "feat/no-origin"], check=True, capture_output=True)
+            head_sha = subprocess.run(
+                ["git", "-C", str(seed), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            # Case A: repo_root is a git repo on detached HEAD without local `main` and `origin` removed
+            local_no_origin = base / "runner_no_origin"
+            subprocess.run(["git", "clone", "--branch", "main", str(remote_bare), str(local_no_origin)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(local_no_origin), "checkout", "--detach", "HEAD"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(local_no_origin), "branch", "-D", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(local_no_origin), "remote", "remove", "origin"], check=True, capture_output=True)
+
+            # Case B: repo_root is not a git repo at all (broken/empty checkout directory)
+            broken_root = base / "broken_non_git_root"
+            broken_root.mkdir()
+
+            policy = json.loads((REPO_ROOT / ".autopilot/policy.json").read_text(encoding="utf-8"))
+            policy["review"]["auto_fix"]["verify_command"] = [
+                "{python}", "-c",
+                "import subprocess; subprocess.run(['git', 'rev-parse', '--verify', 'origin/main'], check=True)",
+            ]
+            pr_meta = {
+                "baseRefName": "main",
+                "headRefName": "feat/no-origin",
+                "headRefOid": head_sha,
+                "isCrossRepository": False,
+                "isDraft": False,
+                "labels": [],
+                "changedFiles": 1,
+                "title": "fix(app): adjust value",
+            }
+            pr_files = [{"filename": "app/calc.py", "additions": 1, "deletions": 1}]
+
+            for label, candidate_root in (("missing-origin", local_no_origin), ("non-git-root", broken_root)):
+                pushed = {"count": 0}
+
+                def _hybrid_runner(cmd, cwd=None, timeout=None, **_kw):
+                    prog = Path(cmd[0]).name.lower()
+                    s = " ".join(str(x) for x in cmd)
+                    if prog.startswith("gh"):
+                        if "issues/210/comments" in s and "--body-file" not in s:
+                            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+                        if "git/ref/heads/feat/no-origin" in s:
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps({"object": {"sha": head_sha}}), "")
+                        if "pr comment" in s:
+                            return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if "gh_bot.py" in s:
+                        if " commit " in s:
+                            idx = cmd.index("--repo")
+                            fdir = cmd[idx + 1]
+                            for k, v in (("user.name", "Bot"), ("user.email", "bot@example.com")):
+                                subprocess.run(["git", "-C", fdir, "config", k, v], check=True, capture_output=True)
+                            subprocess.run(["git", "-C", fdir, "commit", "-m", "autofix"], check=True, capture_output=True)
+                            return subprocess.CompletedProcess(cmd, 0, "", "")
+                        if " pr-comment " in s:
+                            return subprocess.CompletedProcess(cmd, 0, "", "")
+                        if " push " in s:
+                            pushed["count"] += 1
+                            return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if cmd[0] == "agy":
+                        assert cwd is not None
+                        (Path(cwd) / "app/calc.py").write_text("VALUE = 3\n", encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, 0, '{"result":"fixed"}', "")
+                    return subprocess.run(cmd, cwd=cwd, timeout=timeout, capture_output=True, text=True, encoding="utf-8")
+
+                with mock.patch.object(PR_AUTOFIX, "_github_https_remote_url", return_value=remote_bare.as_uri()):
+                    outcome, info = PR_AUTOFIX.attempt_bounded_autofix(
+                        repo="Anc9/Bms-Agent",
+                        pr_number=210,
+                        pr_meta=pr_meta,
+                        pr_files=pr_files,
+                        head_sha=head_sha,
+                        trigger="p0-review",
+                        failure_context="1. **[P0][logic_or_protocol_error] bad value** — `app/calc.py:1`",
+                        policy=policy,
+                        repo_root=candidate_root,
+                        agy_bin="agy",
+                        gh_bot_path=REPO_ROOT / "scripts/gh_bot.py",
+                        runner=_hybrid_runner,
+                    )
+                self.assertEqual(outcome, "pushed", f"{label} failed: {info}")
+                self.assertEqual(pushed["count"], 1, label)
+
 
 if __name__ == "__main__":
     unittest.main()
